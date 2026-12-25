@@ -6,42 +6,45 @@
   <!-- Node 1 -->
   <rect x="40" y="70" width="380" height="250" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="230" y="96" text-anchor="middle" font-size="14" font-weight="700" fill="#24292f">node 1 — pipeline stage 0</text>
-  <text x="230" y="114" text-anchor="middle" font-size="11" fill="#57606a">layers 0–45 · embedding · vision tower</text>
-  <!-- 8 GPUs -->
+  <text x="230" y="114" text-anchor="middle" font-size="11" fill="#57606a">layers 0–45 · embedding · vision processor</text>
   <g>
-    <rect x="70"  y="140" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="113" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 0</text>
-    <rect x="170" y="140" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="213" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 1</text>
-    <rect x="270" y="140" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="313" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 2</text>
-    <rect x="70"  y="215" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="113" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 3</text>
-    <rect x="170" y="215" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="213" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 4</text>
-    <rect x="270" y="215" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="313" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 5</text>
+    <rect x="60"  y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="100" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 0</text>
+    <rect x="148" y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="188" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 1</text>
+    <rect x="236" y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="276" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 2</text>
+    <rect x="324" y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="364" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 3</text>
+    <rect x="60"  y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="100" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 4</text>
+    <rect x="148" y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="188" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 5</text>
+    <rect x="236" y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="276" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 6</text>
+    <rect x="324" y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="364" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 7</text>
   </g>
-  <text x="230" y="300" text-anchor="middle" font-size="11" fill="#57606a">TP = 8 · NVLink · KV pool 20 GiB/GPU · fp8_ds_mla</text>
+  <text x="230" y="286" text-anchor="middle" font-size="11" fill="#57606a">TP = 8 · NVSwitch · KV pool 20 GiB/GPU · fp8_ds_mla</text>
 
   <!-- Node 2 -->
   <rect x="540" y="70" width="380" height="250" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="730" y="96" text-anchor="middle" font-size="14" font-weight="700" fill="#24292f">node 2 — pipeline stage 1</text>
   <text x="730" y="114" text-anchor="middle" font-size="11" fill="#57606a">layers 46–92 · LM head · DSpark draft model</text>
   <g>
-    <rect x="570" y="140" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="613" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 0</text>
-    <rect x="670" y="140" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="713" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 1</text>
-    <rect x="770" y="140" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="813" y="174" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 2</text>
-    <rect x="570" y="215" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="613" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 3</text>
-    <rect x="670" y="215" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="713" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 4</text>
-    <rect x="770" y="215" width="86" height="60" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="813" y="249" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 5</text>
+    <rect x="560" y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="600" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 0</text>
+    <rect x="648" y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="688" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 1</text>
+    <rect x="736" y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="776" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 2</text>
+    <rect x="824" y="132" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="864" y="162" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 3</text>
+    <rect x="560" y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="600" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 4</text>
+    <rect x="648" y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="688" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 5</text>
+    <rect x="736" y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="776" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 6</text>
+    <rect x="824" y="196" width="80" height="52" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/><text x="864" y="226" text-anchor="middle" font-size="12" font-weight="700" fill="#2f6fdb">GPU 7</text>
   </g>
-  <text x="730" y="300" text-anchor="middle" font-size="11" fill="#57606a">TP = 8 · NVLink · KV offload 160 GiB (CPU)</text>
+  <text x="730" y="286" text-anchor="middle" font-size="11" fill="#57606a">TP = 8 · NVSwitch · KV offload 160 GiB (CPU)</text>
 
   <!-- PP link -->
-  <path d="M 424 190 L 536 190" stroke="#e8710a" stroke-width="3" marker-end="url(#a2)"/>
+  <path d="M 424 195 L 536 195" stroke="#e8710a" stroke-width="3" marker-end="url(#a2)"/>
   <defs><marker id="a2" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="#e8710a"/></marker></defs>
-  <text x="480" y="178" text-anchor="middle" font-size="12" font-weight="800" fill="#e8710a">PP-2</text>
-  <text x="480" y="212" text-anchor="middle" font-size="10" fill="#57606a">RoCE v2 · 25GbE</text>
-  <text x="480" y="226" text-anchor="middle" font-size="10" fill="#57606a">2.9–3.5 GB/s</text>
+  <text x="480" y="183" text-anchor="middle" font-size="12" font-weight="800" fill="#e8710a">PP-2</text>
+  <text x="480" y="217" text-anchor="middle" font-size="10" fill="#57606a">RoCE v2 · 25GbE</text>
+  <text x="480" y="231" text-anchor="middle" font-size="10" fill="#57606a">2.9–3.5 GB/s</text>
 
   <!-- clients -->
-  <rect x="380" y="350" width="200" height="44" rx="22" fill="#0f9d58"/>
-  <text x="480" y="368" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">OpenAI-compatible API</text>
+  <rect x="310" y="350" width="340" height="44" rx="22" fill="#0f9d58"/>
+  <text x="480" y="368" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">OpenAI-compatible API · OpenAI 兼容接口</text>
   <text x="480" y="384" text-anchor="middle" font-size="10" fill="#dff5e8">max-model-len 393,216 · max-num-seqs 20</text>
   <path d="M 480 350 L 480 324" stroke="#8c959f" stroke-width="2" marker-end="url(#a3)"/>
   <defs><marker id="a3" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8" fill="#8c959f"/></marker></defs>
