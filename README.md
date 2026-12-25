@@ -8,6 +8,8 @@
 
 A production recipe, patch set and benchmark discipline for serving **Moonshot AI's Kimi K3.1** on A800 (SM80) nodes that the official MXFP4 deployment path cannot support — including speculative decoding over pipeline parallelism, which upstream explicitly does not support yet.
 
+Structured as: **the problem → the missing pieces → what we built → the data → validate it yourself.**
+
 </div>
 
 ---
@@ -25,11 +27,59 @@ A production recipe, patch set and benchmark discipline for serving **Moonshot A
 
 ![Headline speedups](assets/headline-speedups.svg)
 
+## 1 · The problem
+
+Three upstream gaps stack up when you try to serve Kimi-K3-class MoE (93 layers, 896 experts, hybrid KDA + MLA) on Ampere:
+
+1. **The official checkpoint doesn't fit and wouldn't run anyway.** The MXFP4 release is ~1.56 TB — more than 16× A800-80G (1.28 TB VRAM) once a KV pool is considered — and its kernels are gated to Hopper/Blackwell (SM90/SM120).
+2. **Pipeline parallelism × speculative decoding is unsupported.** PP is the natural sharding for 16 cards across 2 nodes, but upstream (vLLM ≤ 0.15, documented) disables speculative decoding under PP, and the DSpark-over-PP question is still open ([vllm-project/vllm#63158](https://github.com/vllm-project/vllm/issues/63158)). Without it, the draft model adds latency instead of throughput.
+3. **bf16 KV caps the pool.** bf16 KV cache holds ~1.38M tokens cluster-wide — the ceiling on concurrency before any tuning starts.
+
+| | Official MXFP4 path | This repo (k31q v2) |
+|---|---|---|
+| Weights on disk | ~1,561 GB | **~691 GB** |
+| Fits 16× A800-80G | ✗ | **✓** (KV pool 20 GiB/GPU + 160 GiB CPU offload) |
+| SM80 kernels | ✗ (gated SM90/SM120) | **✓** backported marlin MoE + MLA attention |
+| Speculative decoding | ✗ over PP (unsupported ≤0.15) | **✓** DSpark-style draft on the PP last stage |
+| Max context | — | **393,216 tokens** |
+
 ![Cluster topology](assets/architecture.svg)
 
-## Results
+## 2 · The missing pieces
 
-### Every step measured, every gain kept
+None of these exist upstream in a form Ampere can use; each had to be closed by a patch:
+
+- **SM80 MoE + attention kernels.** marlin MoE gate is `SM90/SM120`-only; MLA extend/decode kernels (including the `Lk == 160` head-dim branch) need SM80 geometry fixes.
+- **fp8 KV for MLA on Ampere.** The `fp8_ds_mla` layout is *storage-only* — pages dequantize on load, no native fp8 arithmetic needed — but no SM80 path ships. The same argument is being made engine-side for vLLM in [vllm-project/vllm#59016](https://github.com/vllm-project/vllm/issues/59016) (RFC: software-dequant fp8 KV for MLA on sm80/sm86).
+- **Speculative decoding that survives PP.** Draft-model micro-batching under PP mis-slices per-request draft tokens (`num_draft_tokens_per_req`); CUDA graph capture only covers batch 1 by default.
+- **Ops glue.** Port-release races, orphan containers, ready-checks that don't check readiness — none of it glamorous, all of it load-bearing.
+
+## 3 · What we built
+
+12 patches against the SGLang 0.5.23 PyPI wheel, all in [`patches/`](patches/):
+
+| Patch | ~Lines | What it does |
+|---|---:|---|
+| `srt_mem_cache_memory_pool.py` | 3,944 | hybrid KDA+MLA KV/state pool, fp8_ds_mla, offload tiers |
+| `srt_models_kimi_k3.py` | 3,365 | K3.1 model wiring: 24 gated-MLA + 69 KDA layers |
+| `srt_arg_groups_overrides.py` | 3,122 | new-model argument surface |
+| `kernels_ops_attention_extend_attention.py` | 1,324 | MLA prefill geometry on SM80 |
+| `kernels_ops_attention_decode_attention.py` | 1,201 | MLA decode incl. Lk==160 branch |
+| `srt_layers_quantization_mxfp4.py` | 1,208 | MXFP4 MoE marlin path |
+| `srt_configs_model_config.py` | 1,625 | register the `kimi_k31` architecture |
+| `srt_multimodal_processors_kimi_k3.py` | 144 | vision processor |
+| `srt_configs_hybrid_arch.py` | 95 | hybrid arch config |
+| `srt_layers_quantization_mxfp4_marlin_moe.py` | 73 | **relax SM90/SM120 gate → SM80** |
+| `srt_configs_kimi_k3.py` | 34 | config defaults |
+| `kernels_ops_attention_kda_fused_decode.py` | 13 | fused KDA decode kernel |
+
+Plus the ops discipline that kept it production-safe:
+
+- **Watchdog + autorestart**: crash → auto-restart → auto-bench smoke, all logged
+- **Promote gates**: a change reaches production only after a same-protocol A/B win + watchdog green
+- **Evidence tiers**: every number in this README traces to a raw `bench-result.txt` / `.jsonl` retained on the cluster
+
+## 4 · The data
 
 Two benchmark protocols, both with raw logs retained. Gains were promoted only after a same-round A/B beat the incumbent; failed candidates were reverted and are listed too.
 
@@ -37,8 +87,6 @@ Two benchmark protocols, both with raw logs retained. Gains were promoted only a
 
 **Protocol A** (vLLM `benchmark_serving`, 16-way, 64 prompts × 512-in/256-out): `205.35 → 244.23 → 254.73 → 267.80 tok/s`
 **Protocol B** (20-way steady-state, ABBA-controlled): `360 → 509–515 tok/s`, with the A-leg re-run (351) confirming the gain is real, not time drift.
-
-### What the tuning steps actually were
 
 | Step | Change | Result (Protocol A) | Verdict |
 |---|---|---:|---|
@@ -59,54 +107,16 @@ Two benchmark protocols, both with raw logs retained. Gains were promoted only a
 - TTFT @ 64K cold prompt: **22.3 s**; @ 262K with 131K uncached: **62.9 s** (prefix cache skips half the prefill)
 - Quality across the whole campaign: **AIME 2025 96.7% (29/30)**, **MMLU 5-shot 90.70%±1.20** (lm-eval harness)
 
-## Why this is non-trivial
+## 5 · Validate it yourself
 
-The official MXFP4 checkpoint is ~1.56 TB — it does not fit 16× A800 (1.28 TB VRAM) once KV cache is considered, and its kernels are gated to Hopper/Blackwell. Our path:
+Everything needed to reproduce the numbers is in the repo:
 
-| | Official MXFP4 path | This repo (k31q v2) |
-|---|---|---|
-| Weights on disk | ~1,561 GB | **~691 GB** |
-| Fits 16× A800-80G | ✗ | **✓** (KV pool 20 GiB/GPU + 160 GiB CPU offload) |
-| SM80 kernels | ✗ (gated SM90/SM120) | **✓** backported marlin MoE + MLA attention |
-| Speculative decoding | ✗ over PP (unsupported ≤0.15) | **✓** DSpark-style draft on the PP last stage |
-| Max context | — | **393,216 tokens** |
+- **Bench protocol**: [`docs/bench-protocol.md`](docs/bench-protocol.md) — fixed prompts, fixed sampling, same-round A/B rules
+- **Driver scripts**: [`scripts/bench/`](scripts/bench/) — 13 benchmark/promote scripts including the port-race and orphan-container handling
+- **Tuning log**: [`docs/tuning-log.md`](docs/tuning-log.md) — every step above, including the negative results
+- **SM80 findings**: [`docs/findings-sm80.md`](docs/findings-sm80.md) and [`docs/sm80-blockers.md`](docs/sm80-blockers.md) — what breaks on Ampere and why
 
-### What we changed vs upstream (SGLang 0.5.23)
-
-12 patches, all in [`patches/`](patches/), applied against the PyPI wheel:
-
-| Patch | ~Lines | What it does |
-|---|---:|---|
-| `srt_mem_cache_memory_pool.py` | 3,944 | hybrid KDA+MLA KV/state pool, fp8_ds_mla, offload tiers |
-| `srt_models_kimi_k3.py` | 3,365 | K3.1 model wiring: 24 gated-MLA + 69 KDA layers |
-| `srt_arg_groups_overrides.py` | 3,122 | new-model argument surface |
-| `kernels_ops_attention_extend_attention.py` | 1,324 | MLA prefill geometry on SM80 |
-| `kernels_ops_attention_decode_attention.py` | 1,201 | MLA decode incl. Lk==160 branch |
-| `srt_layers_quantization_mxfp4.py` | 1,208 | MXFP4 MoE marlin path |
-| `srt_configs_model_config.py` | 1,625 | register the `kimi_k31` architecture |
-| `srt_multimodal_processors_kimi_k3.py` | 144 | vision processor |
-| `srt_configs_hybrid_arch.py` | 95 | hybrid arch config |
-| `srt_layers_quantization_mxfp4_marlin_moe.py` | 73 | **relax SM90/SM120 gate → SM80** |
-| `srt_configs_kimi_k3.py` | 34 | config defaults |
-| `kernels_ops_attention_kda_fused_decode.py` | 13 | fused KDA decode kernel |
-
-Plus ops glue that mattered as much as the kernels: a service watchdog, port-release race fixes, orphan-container cleanup, ready-check that actually checks readiness.
-
-## Ops discipline
-
-- **Watchdog + autorestart**: crash → auto-restart → auto-bench smoke, all logged
-- **Promote gates**: a change reaches production only after a same-protocol A/B win + watchdog green
-- **Evidence tiers**: every number in this README traces to a raw `bench-result.txt` / `.jsonl` retained on the cluster
-
-## Repository layout
-
-```
-├── patches/sglang-k31q-pp/     # the 12 patches above (serving path)
-├── patches/sglang-sm80-mxfp4/  # earlier SM80 MXFP4 campaign (backports, attention, spec-decode)
-├── scripts/bench/              # 13 benchmark/promote driver scripts (A/B discipline)
-├── docs/                       # tuning log, bench protocol, SM80 findings & blockers
-└── assets/                     # charts (SVG, bilingual)
-```
+If you're serving Kimi-K3-class models on A800/SM80 and hit any of the gaps in §2, please open an issue — patches were validated on one cluster; independent reproduction is exactly what we'd like to see. The engine-side fp8-KV-for-MLA discussion continues in [vllm-project/vllm#59016](https://github.com/vllm-project/vllm/issues/59016).
 
 ## Acknowledgements
 
@@ -122,5 +132,3 @@ Weights used: community k31q v2 build (darkmaniac7), EXL3 3-bit conversions (fio
 ## License
 
 MIT — see [LICENSE](LICENSE). Patches modify upstream SGLang; upstream licenses apply to their code.
-
-</div>
