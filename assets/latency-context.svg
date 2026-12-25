@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="300" viewBox="0 0 920 300" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+  <rect width="920" height="300" fill="#ffffff"/>
+  <text x="460" y="28" text-anchor="middle" font-size="18" font-weight="700" fill="#24292f">Latency &amp; long-context · 延迟与长上下文能力</text>
+
+  <!-- Left: TTFT distribution across the chain -->
+  <text x="240" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#24292f">Median TTFT — same round, 16-way benchmark</text>
+  <line x1="60" y1="240" x2="440" y2="240" stroke="#d0d7de"/>
+  <!-- scale: 11220ms -> 300px ; 930ms -> 25px -->
+  <rect x="90"  y="90" width="300" height="34" fill="#9e9e9e"/>
+  <text x="248" y="80" text-anchor="middle" font-size="12" font-weight="700" fill="#6e7781">11,220 ms</text>
+  <text x="248" y="112" text-anchor="middle" font-size="10" fill="#ffffff">before (baseline-original)</text>
+  <rect x="90"  y="170" width="25" height="34" fill="#0f9d58"/>
+  <text x="125" y="192" font-size="12" font-weight="800" fill="#0f9d58">930 ms</text>
+  <text x="250" y="192" font-size="11" fill="#57606a">after MBT 6144 + KV 20 GiB</text>
+  <text x="250" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="#0f9d58">12.1× faster time-to-first-token</text>
+
+  <!-- Right: long context -->
+  <text x="700" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#24292f">Long-context, verified in production</text>
+  <g font-size="11" fill="#24292f">
+    <rect x="520" y="90"  width="360" height="40" rx="6" fill="#dbe9ff" stroke="#2f6fdb"/>
+    <text x="535" y="108" font-weight="700">384K context needle test — PASS</text>
+    <text x="535" y="122" font-size="10" fill="#57606a">300,629-token exact retrieval · cold 148.5 s / warm 4.8 s</text>
+    <rect x="520" y="142" width="360" height="40" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="535" y="160" font-weight="700">TTFT @ 64K prompt (cold) — 22.3 s</text>
+    <text x="535" y="174" font-size="10" fill="#57606a">raw night23/bench.jsonl, cache=0</text>
+    <rect x="520" y="194" width="360" height="40" rx="6" fill="#f6f8fa" stroke="#d0d7de"/>
+    <text x="535" y="212" font-weight="700">TTFT @ 262K prompt (131K uncached) — 62.9 s</text>
+    <text x="535" y="226" font-size="10" fill="#57606a">prefix cache hit skips half the prefill</text>
+    <rect x="520" y="246" width="360" height="40" rx="6" fill="#e6f4ea" stroke="#0f9d58"/>
+    <text x="535" y="264" font-weight="700">Quality through it all: AIME 96.7% · MMLU 90.70%</text>
+    <text x="535" y="278" font-size="10" fill="#57606a">no regression across the entire tuning campaign</text>
+  </g>
+</svg>
