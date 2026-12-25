@@ -1,10 +1,10 @@
 <div align="center">
 
-# Serving Kimi K3.1 (2.8T MoE) on 24× A800 — k31q + DSpark + Pipeline Parallelism
+# Serving Kimi K3.1 (2.8T MoE) on 24× A800 — k31q + DFlash2 + Pipeline Parallelism
 
 **[English](./README.md) | [简体中文](./README.zh-CN.md)**
 
-![GPU](https://img.shields.io/badge/GPU-24%C3%97A800--80G-2f6fdb) ![Context](https://img.shields.io/badge/context-393K_tokens-0f9d58) ![Throughput](https://img.shields.io/badge/aggregate-509%E2%80%93515_tok%2Fs_(c20)-e8710a) ![License](https://img.shields.io/badge/license-MIT-blue)
+![GPU](https://img.shields.io/badge/GPU-24%C3%97A800--80G-2f6fdb) ![Context](https://img.shields.io/badge/context-393K_tokens-0f9d58) ![Throughput](https://img.shields.io/badge/peak_633_tok%2Fs_total_(c16)-e8710a) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 A production recipe, patch set and benchmark discipline for serving **Moonshot AI's Kimi K3.1** on A800 (SM80) nodes that the official MXFP4 deployment path cannot support — including speculative decoding over pipeline parallelism, which upstream explicitly does not support yet.
 
@@ -16,25 +16,27 @@ Structured as: **the problem → the missing pieces → what we built → the da
 
 ## TL;DR
 
-| Metric | Before | After | Δ |
-|---|---:|---:|---|
-| Single-stream decode (tok/s) | 9.4 | **58.6** | **6.3×** |
-| Median TTFT, 16-way (ms) | 11,220 | **930** | **12.1×** |
-| Aggregate, 20-way steady (tok/s) | 360 | **509–515** | **+40%** |
-| Aggregate, 16-way chain (tok/s) | 205.4 | **267.8** | **+30%** |
-| Long context | — | **393K** | needle-verified @ 384K |
-| Quality kept | — | **AIME 96.7% · MMLU 90.70%** | no regression through the whole campaign |
+All numbers below are the **24-GPU production config** (TP8×PP3, 3 nodes, layer split 39/39/15), measured Dec 24 against the live service — raw `bench-results/c01–c20.json` retained on the cluster.
 
-All A/B deltas in the table above were measured on the **16-GPU tuning config** (TP8×PP2, 2 nodes, Dec 16–21); long-context TTFT was measured on the **24-GPU production config** (Dec 23). Numbers are not directly comparable across the two configs — each claim below is tagged with its config.
+| Metric | Value (24-GPU production) |
+|---|---|
+| Single-stream decode | **35.7 tok/s** · median TTFT **1.5 s** |
+| Aggregate, 16-way (peak) | **118.4 tok/s** output / **633 tok/s** total (in+out) |
+| Aggregate, 20-way steady | **115.2 / 616 tok/s** · median TTFT 2.7 s |
+| Long context | **393K** — needle-verified @ 384K |
+| Long-context TTFT | 64K cold **22.3 s** · 262K (131K uncached) **62.9 s** |
+| Quality | **MMLU 5-shot 90.70%±1.20** (lm-eval) · AIME 2025 **96.7%** (sample-averaged) |
 
-![Headline speedups](assets/headline-speedups.svg)
+Which knob actually moves throughput was established in a same-round A/B tuning campaign on the 16-GPU 2-node config (Dec 16–21, peak 267.8 tok/s output at 16-way) — the step-by-step record, including reverted candidates, lives in [`docs/tuning-log.md`](docs/tuning-log.md). The 16-GPU and 24-GPU configs are not directly comparable; every claim above is tagged to the config it was measured on.
+
+![Throughput vs concurrency](assets/throughput-concurrency.svg)
 
 ## 1 · The problem
 
 Three upstream gaps stack up when you try to serve Kimi-K3-class MoE (93 layers, 896 experts, hybrid KDA + MLA) on Ampere:
 
 1. **The official checkpoint doesn't fit and wouldn't run anyway.** The MXFP4 release is ~1.56 TB — more than 16× A800-80G (1.28 TB VRAM) once a KV pool is considered — and its kernels are gated to Hopper/Blackwell (SM90/SM120).
-2. **Pipeline parallelism × speculative decoding is unsupported.** PP is the natural sharding for 16–24 cards across 2–3 nodes, but upstream (vLLM ≤ 0.15, documented) disables speculative decoding under PP, and the DSpark-over-PP question is still open ([vllm-project/vllm#63158](https://github.com/vllm-project/vllm/issues/63158)). Without it, the draft model adds latency instead of throughput.
+2. **Pipeline parallelism × speculative decoding is unsupported.** PP is the natural sharding for 16–24 cards across 2–3 nodes, but upstream (vLLM ≤ 0.15, documented) disables speculative decoding under PP, and the draft-over-PP question is still open ([vllm-project/vllm#63158](https://github.com/vllm-project/vllm/issues/63158)). Without it, the draft model adds latency instead of throughput.
 3. **bf16 KV caps the pool.** bf16 KV cache holds ~1.38M tokens cluster-wide — the ceiling on concurrency before any tuning starts.
 
 | | Official MXFP4 path | This repo (k31q v2) |
@@ -42,7 +44,7 @@ Three upstream gaps stack up when you try to serve Kimi-K3-class MoE (93 layers,
 | Weights on disk | ~1,561 GB | **~691 GB** |
 | Fits 16× A800-80G | ✗ | **✓** (KV pool 20 GiB/GPU + 160 GiB CPU offload) |
 | SM80 kernels | ✗ (gated SM90/SM120) | **✓** backported marlin MoE + MLA attention |
-| Speculative decoding | ✗ over PP (unsupported ≤0.15) | **✓** DSpark-style draft on the PP last stage |
+| Speculative decoding | ✗ over PP (unsupported ≤0.15) | **✓** DFlash2 draft (n=4, block rejection) on the PP last stage |
 | Max context | — | **393,216 tokens** |
 
 ![Cluster topology](assets/architecture.svg)
@@ -51,8 +53,8 @@ Three upstream gaps stack up when you try to serve Kimi-K3-class MoE (93 layers,
 
 | Phase | Topology | Period | Role |
 |---|---|---|---|
-| Tuning campaign | TP8×PP2, 2 nodes, **16 GPUs** | Dec 16 → Dec 21 | every A/B number in this README (205→268, 360→509–515) was measured here |
-| **Current production** | TP8×PP3, 3 nodes, **24 GPUs**, layer split 39/39/15 | Dec 21 → now | live serving; long-context TTFT (64K 22.3 s / 262K 62.9 s) measured here |
+| Tuning campaign | TP8×PP2, 2 nodes, **16 GPUs** | Dec 16 → Dec 21 | same-round A/B selection of every production knob (peak 267.8 tok/s @ 16-way); record in [`docs/tuning-log.md`](docs/tuning-log.md) |
+| **Current production** | TP8×PP3, 3 nodes, **24 GPUs**, layer split 39/39/15 | Dec 21 → now | live serving; concurrency curve (35.7→633 tok/s), long-context TTFT (64K 22.3 s / 262K 62.9 s) measured here |
 
 The extra node buys KV-pool headroom (20 GiB × 24) for the 20-way steady workload; the same patch set and the same tuning recipe serve both configs unchanged.
 
@@ -92,31 +94,42 @@ Plus the ops discipline that kept it production-safe:
 
 ## 4 · The data
 
-Two benchmark protocols, both with raw logs retained. Gains were promoted only after a same-round A/B beat the incumbent; failed candidates were reverted and are listed too.
+### Production throughput — 24 GPUs (primary)
 
-![Tuning chain](assets/tuning-chain.svg)
+vLLM `benchmark_serving` against the live service, Dec 24; prompts ≈1,112 in / 256 out; raw JSON retained per level.
 
-**Protocol A** (vLLM `benchmark_serving`, 16-way, 64 prompts × 512-in/256-out): `205.35 → 244.23 → 254.73 → 267.80 tok/s`
-**Protocol B** (20-way steady-state, ABBA-controlled): `360 → 509–515 tok/s`, with the A-leg re-run (351) confirming the gain is real, not time drift.
+| Concurrency | Output tok/s | Total tok/s (in+out) | Median TTFT |
+|---:|---:|---:|---:|
+| 1 | 35.7 | 190.5 | 1.51 s |
+| 4 | 77.6 | 414.6 | 1.56 s |
+| 8 | 98.2 | 532.5 | 1.63 s |
+| **16 (peak)** | **118.4** | **632.9** | 2.76 s |
+| 20 (steady) | 115.2 | 615.6 | 2.70 s |
 
-| Step | Change | Result (Protocol A) | Verdict |
-|---|---|---:|---|
-| baseline-original | socket pinning + 16-way | 205.35 | kept |
-| exp3 | max-num-batched-tokens 3072→6144, KV pool 24→20 GiB/GPU | 244.23 | **kept** (TTFT 11,220→930 ms) |
-| exp5 | prefix retention 9216 | 254.73 | **kept** |
-| iter5 | CUDA graph capture sizes [1..16] | 267.80 | **kept** |
-| iter7 | DBO `pp-p2p-overlap` | — | **kept** (step-time gate −10%) |
-| draft d8/d6 | draft NUM_TOKENS 11→8/6 | 251.20 / 249.06 | reverted |
-| accept-weight 0.60 | speculative accept weight | 242.51 | reverted |
-| MBT 8192 | max-num-batched-tokens | 229.81 | reverted (6144 is the sweet spot) |
+![Throughput vs concurrency](assets/throughput-concurrency.svg)
 
 ### Latency & long context
 
 ![Latency and long-context](assets/latency-context.svg)
 
 - **384K needle test PASS** — exact retrieval of a sentinel at 300,629 tokens (cold 148.5 s / warm 4.8 s)
-- TTFT @ 64K cold prompt: **22.3 s**; @ 262K with 131K uncached: **62.9 s** (prefix cache skips half the prefill)
-- Quality across the whole campaign: **AIME 2025 96.7% (29/30)**, **MMLU 5-shot 90.70%±1.20** (lm-eval harness)
+- TTFT @ 64K cold prompt: **22.3 s**; @ 262K with 131K uncached: **62.9 s** (prefix cache skips half the prefill; measured Dec 23 on the same 24-GPU PP3 config running the earlier DSpark n=11 draft — since switched to DFlash2 n=4)
+- Quality: **MMLU 5-shot 90.70%±1.20** (lm-eval harness); **AIME 2025 96.7%** — sample-averaged scoring (25×2), per-question 0/1 detail not retained; treat as directional
+
+### Tuning campaign record (16-GPU config, historical)
+
+The A/B discipline that selected every production knob — same-protocol wins only, candidates that lost were reverted. Raw logs for each step are retained on the cluster; full narrative in [`docs/tuning-log.md`](docs/tuning-log.md).
+
+| Step | Change | Result (16-way, output tok/s) | Verdict |
+|---|---|---:|---|
+| baseline-original | socket pinning + 16-way | 205.35 | kept |
+| exp3 | max-num-batched-tokens 3072→6144, KV pool 24→20 GiB/GPU | 244.23 | **kept** |
+| exp5 | prefix retention 9216 | 254.73 | **kept** |
+| iter5 | CUDA graph capture sizes [1..16] | 267.80 | **kept** |
+| iter7 | DBO `pp-p2p-overlap` | — | **kept** (step-time gate −10%) |
+| draft d8/d6 | draft NUM_TOKENS 11→8/6 | 251.20 / 249.06 | reverted |
+| accept-weight 0.60 | speculative accept weight | 242.51 | reverted |
+| MBT 8192 | max-num-batched-tokens | 229.81 | reverted (6144 is the sweet spot) |
 
 ## 5 · Validate it yourself
 

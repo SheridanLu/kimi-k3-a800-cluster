@@ -1,10 +1,10 @@
 <div align="center">
 
-# 在 24× A800 上服务 Kimi K3.1（2.8T MoE）— k31q + DSpark + 流水线并行
+# 在 24× A800 上服务 Kimi K3.1（2.8T MoE）— k31q + DFlash2 + 流水线并行
 
 **[English](./README.md) | [简体中文](./README.zh-CN.md)**
 
-![GPU](https://img.shields.io/badge/GPU-24%C3%97A800--80G-2f6fdb) ![Context](https://img.shields.io/badge/context-393K_tokens-0f9d58) ![Throughput](https://img.shields.io/badge/aggregate-509%E2%80%93515_tok%2Fs_(c20)-e8710a) ![License](https://img.shields.io/badge/license-MIT-blue)
+![GPU](https://img.shields.io/badge/GPU-24%C3%97A800--80G-2f6fdb) ![Context](https://img.shields.io/badge/context-393K_tokens-0f9d58) ![Throughput](https://img.shields.io/badge/peak_633_tok%2Fs_total_(c16)-e8710a) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 一套生产级配方、补丁集与基准测试纪律，用于在 **官方 MXFP4 部署路径无法支持的 A800（SM80）节点**上服务**月之暗面 Kimi K3.1**——包括上游明确不支持yet的"流水线并行之上的投机解码"。
 
@@ -16,25 +16,27 @@
 
 ## TL;DR
 
-| 指标 | 之前 | 之后 | 提升 |
-|---|---:|---:|---|
-| 单流解码（tok/s） | 9.4 | **58.6** | **6.3×** |
-| 首字延迟中位数，16 路（ms） | 11,220 | **930** | **12.1×** |
-| 聚合吞吐，20 路稳态（tok/s） | 360 | **509–515** | **+40%** |
-| 聚合吞吐，16 路链（tok/s） | 205.4 | **267.8** | **+30%** |
-| 长上下文 | — | **393K** | 384K needle 实测通过 |
-| 质量保持 | — | **AIME 96.7% · MMLU 90.70%** | 全程无回退 |
+下表所有数字均为 **24 卡生产口径**（TP8×PP3，3 节点，39/39/15 切分），12-24 对在线服务实测——原始 `bench-results/c01–c20.json` 留存在集群上。
 
-> 上表所有 A/B 提升均测于 **16 卡调优口径**（TP8×PP2 双节点，12-16~12-21）；长上下文 TTFT 测于 **24 卡生产口径**（12-23）。两套配置的数字不可直接互比——下文每条数据都标注了所属口径。
+| 指标 | 数值（24 卡生产） |
+|---|---|
+| 单流解码 | **35.7 tok/s** · 首字延迟中位数 **1.5 s** |
+| 聚合吞吐，16 路（峰值） | 生成 **118.4 tok/s** / 总计 **633 tok/s**（含输入） |
+| 聚合吞吐，20 路稳态 | **115.2 / 616 tok/s** · 首字延迟中位数 2.7 s |
+| 长上下文 | **393K** · 384K needle 实测通过 |
+| 长上下文 TTFT | 64K 冷启动 **22.3 s** · 262K（131K 未命中）**62.9 s** |
+| 质量 | **MMLU 5-shot 90.70%±1.20**（lm-eval）· AIME 2025 **96.7%**（采样平均判分口径） |
 
-![Headline speedups](assets/headline-speedups.svg)
+> 哪个参数真正提升吞吐，是在 **16 卡双节点调优口径**（12-16~12-21，16 路生成峰值 267.8 tok/s）里用同轮 A/B 裁决出来的——含回滚项的完整记录见 [`docs/tuning-log.md`](docs/tuning-log.md)。16 卡与 24 卡口径不可直接互比，上文每条数字都标注了所属口径。
+
+![Throughput vs concurrency](assets/throughput-concurrency.svg)
 
 ## 1 · 问题
 
 在 Ampere 上服务 Kimi-K3 级 MoE（93 层、896 专家、KDA+MLA 混合架构），三个上游缺口会叠加在一起：
 
 1. **官方 checkpoint 装不下、也跑不起来。** MXFP4 版本约 1.56 TB——算上 KV pool 已超 16× A800-80G（1.28 TB 显存），且其 kernel 只对 Hopper/Blackwell（SM90/SM120）放行。
-2. **流水线并行 × 投机解码不被支持。** PP 是 16–24 卡跨 2–3 节点最自然的切分方式，但上游（vLLM ≤ 0.15，有文档明示）在 PP 下禁用投机解码，DSpark-over-PP 至今仍是未决 issue（[vllm-project/vllm#63158](https://github.com/vllm-project/vllm/issues/63158)）。缺了它，draft 模型只增加延迟、不贡献吞吐。
+2. **流水线并行 × 投机解码不被支持。** PP 是 16–24 卡跨 2–3 节点最自然的切分方式，但上游（vLLM ≤ 0.15，有文档明示）在 PP 下禁用投机解码，draft-over-PP 至今仍是未决 issue（[vllm-project/vllm#63158](https://github.com/vllm-project/vllm/issues/63158)）。缺了它，draft 模型只增加延迟、不贡献吞吐。
 3. **bf16 KV 封顶了容量。** bf16 KV cache 全集群只能装约 138 万 tokens——这是所有调优开始前的并发上限。
 
 | | 官方 MXFP4 路径 | 本仓库（k31q v2） |
@@ -42,7 +44,7 @@
 | 权重占用 | ~1,561 GB | **~691 GB** |
 | 装进 16× A800-80G | ✗ | **✓**（KV pool 20 GiB/卡 + 160 GiB CPU offload） |
 | SM80 kernel | ✗（SM90/SM120 gate） | **✓** backport marlin MoE + MLA attention |
-| 投机解码 | ✗ PP 下不支持（≤0.15） | **✓** DSpark 式 draft 跑在 PP 末级 |
+| 投机解码 | ✗ PP 下不支持（≤0.15） | **✓** DFlash2 draft（n=4，block rejection）跑在 PP 末级 |
 | 最大上下文 | — | **393,216 tokens** |
 
 ![Cluster topology](assets/architecture.svg)
@@ -51,8 +53,8 @@
 
 | 阶段 | 拓扑 | 时间 | 角色 |
 |---|---|---|---|
-| 调优战役 | TP8×PP2，2 节点，**16 卡** | 12-16 → 12-21 | 本 README 所有 A/B 数字（205→268、360→509–515）均测于此 |
-| **现役生产** | TP8×PP3，3 节点，**24 卡**，层切分 39/39/15 | 12-21 → 今 | 在线服务；长上下文 TTFT（64K 22.3s / 262K 62.9s）测于此 |
+| 调优战役 | TP8×PP2，2 节点，**16 卡** | 12-16 → 12-21 | 同轮 A/B 裁决所有生产参数（16 路生成峰值 267.8 tok/s）；记录见 [`docs/tuning-log.md`](docs/tuning-log.md) |
+| **现役生产** | TP8×PP3，3 节点，**24 卡**，层切分 39/39/15 | 12-21 → 今 | 在线服务；并发曲线（35.7→633 tok/s）、长上下文 TTFT（64K 22.3s / 262K 62.9s）测于此 |
 
 多加的节点换来更大的 KV 池余量（20 GiB × 24），支撑 20 路稳态负载；同一套补丁、同一套调优配方，两种配置通吃。
 
@@ -115,7 +117,7 @@
 ![Latency and long-context](assets/latency-context.svg)
 
 - **384K needle 测试 PASS**——在 300,629 tokens 处精确命中哨兵（冷 148.5 s / 热 4.8 s）
-- 64K 冷 prompt 首字延迟：**22.3 s**；262K（131K 未命中）：**62.9 s**（prefix cache 跳过一半 prefill）
+- 64K 冷 prompt 首字延迟：**22.3 s**；262K（131K 未命中）：**62.9 s**（prefix cache 跳过一半 prefill；测于 12-23，同为 24 卡 PP3 但投机方法当时还是 DSpark n=11，现役已切 DFlash2 n=4）
 - 全程质量抽查：**AIME 2025 96.7%（29/30）**、**MMLU 5-shot 90.70%±1.20**（lm-eval harness）
 
 ## 5 · 验证邀约

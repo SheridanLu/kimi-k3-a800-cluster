@@ -2,17 +2,19 @@
   <rect width="920" height="300" fill="#ffffff"/>
   <text x="460" y="28" text-anchor="middle" font-size="18" font-weight="700" fill="#24292f">Latency &amp; long-context · 延迟与长上下文能力</text>
 
-  <!-- Left: TTFT distribution across the chain -->
-  <text x="240" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#24292f">Median TTFT — same round, 16-way benchmark</text>
+  <!-- Left: TTFT across concurrency, 24-GPU production (horizontal bars, scale 2760ms -> 280px) -->
+  <text x="240" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#24292f">Median TTFT by concurrency — 24-GPU production</text>
   <line x1="60" y1="240" x2="440" y2="240" stroke="#d0d7de"/>
-  <!-- scale: 11220ms -> 300px ; 930ms -> 25px -->
-  <rect x="90"  y="90" width="300" height="34" fill="#9e9e9e"/>
-  <text x="248" y="80" text-anchor="middle" font-size="12" font-weight="700" fill="#6e7781">11,220 ms</text>
-  <text x="248" y="112" text-anchor="middle" font-size="10" fill="#ffffff">before (baseline-original)</text>
-  <rect x="90"  y="170" width="25" height="34" fill="#0f9d58"/>
-  <text x="125" y="192" font-size="12" font-weight="800" fill="#0f9d58">930 ms</text>
-  <text x="250" y="192" font-size="11" fill="#57606a">after MBT 6144 + KV 20 GiB</text>
-  <text x="250" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="#0f9d58">12.1× faster time-to-first-token · 首字延迟快 12.1 倍</text>
+  <rect x="90" y="100" width="153" height="30" fill="#0f9d58"/>
+  <text x="252" y="120" font-size="12" font-weight="800" fill="#0f9d58">1.51 s</text>
+  <text x="86" y="120" text-anchor="end" font-size="11" fill="#57606a">c1</text>
+  <rect x="90" y="150" width="280" height="30" fill="#9e9e9e"/>
+  <text x="378" y="170" font-size="12" font-weight="700" fill="#6e7781">2.76 s</text>
+  <text x="86" y="170" text-anchor="end" font-size="11" fill="#57606a">c16</text>
+  <rect x="90" y="200" width="274" height="30" fill="#9e9e9e"/>
+  <text x="372" y="220" font-size="12" font-weight="700" fill="#6e7781">2.70 s</text>
+  <text x="86" y="220" text-anchor="end" font-size="11" fill="#57606a">c20</text>
+  <text x="250" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="#0f9d58">1.5 s single-stream TTFT in production · 生产单流首字 1.5 秒</text>
 
   <!-- Right: long context -->
   <text x="700" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#24292f">Long-context, verified in production</text>
@@ -27,7 +29,7 @@
     <text x="535" y="212" font-weight="700">TTFT @ 262K prompt (131K uncached) — 62.9 s</text>
     <text x="535" y="226" font-size="10" fill="#57606a">prefix cache hit skips half the prefill</text>
     <rect x="520" y="246" width="360" height="40" rx="6" fill="#e6f4ea" stroke="#0f9d58"/>
-    <text x="535" y="264" font-weight="700">Quality through it all: AIME 96.7% · MMLU 90.70%</text>
+    <text x="535" y="264" font-weight="700">Quality: MMLU 90.70% · AIME 96.7% (sample-avg)</text>
     <text x="535" y="278" font-size="10" fill="#57606a">no regression across the entire tuning campaign</text>
   </g>
 </svg>
