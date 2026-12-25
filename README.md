@@ -1,10 +1,10 @@
 <div align="center">
 
-# Serving Kimi K3.1 (2.8T MoE) on 16× A800 — k31q + DSpark + Pipeline Parallelism
+# Serving Kimi K3.1 (2.8T MoE) on 24× A800 — k31q + DSpark + Pipeline Parallelism
 
 **[English](./README.md) | [简体中文](./README.zh-CN.md)**
 
-![GPU](https://img.shields.io/badge/GPU-16%C3%97A800--80G-2f6fdb) ![Context](https://img.shields.io/badge/context-393K_tokens-0f9d58) ![Throughput](https://img.shields.io/badge/aggregate-509%E2%80%93515_tok%2Fs_(c20)-e8710a) ![License](https://img.shields.io/badge/license-MIT-blue)
+![GPU](https://img.shields.io/badge/GPU-24%C3%97A800--80G-2f6fdb) ![Context](https://img.shields.io/badge/context-393K_tokens-0f9d58) ![Throughput](https://img.shields.io/badge/aggregate-509%E2%80%93515_tok%2Fs_(c20)-e8710a) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 A production recipe, patch set and benchmark discipline for serving **Moonshot AI's Kimi K3.1** on A800 (SM80) nodes that the official MXFP4 deployment path cannot support — including speculative decoding over pipeline parallelism, which upstream explicitly does not support yet.
 
@@ -25,6 +25,8 @@ Structured as: **the problem → the missing pieces → what we built → the da
 | Long context | — | **393K** | needle-verified @ 384K |
 | Quality kept | — | **AIME 96.7% · MMLU 90.70%** | no regression through the whole campaign |
 
+All A/B deltas in the table above were measured on the **16-GPU tuning config** (TP8×PP2, 2 nodes, Dec 16–21); long-context TTFT was measured on the **24-GPU production config** (Dec 23). Numbers are not directly comparable across the two configs — each claim below is tagged with its config.
+
 ![Headline speedups](assets/headline-speedups.svg)
 
 ## 1 · The problem
@@ -32,7 +34,7 @@ Structured as: **the problem → the missing pieces → what we built → the da
 Three upstream gaps stack up when you try to serve Kimi-K3-class MoE (93 layers, 896 experts, hybrid KDA + MLA) on Ampere:
 
 1. **The official checkpoint doesn't fit and wouldn't run anyway.** The MXFP4 release is ~1.56 TB — more than 16× A800-80G (1.28 TB VRAM) once a KV pool is considered — and its kernels are gated to Hopper/Blackwell (SM90/SM120).
-2. **Pipeline parallelism × speculative decoding is unsupported.** PP is the natural sharding for 16 cards across 2 nodes, but upstream (vLLM ≤ 0.15, documented) disables speculative decoding under PP, and the DSpark-over-PP question is still open ([vllm-project/vllm#63158](https://github.com/vllm-project/vllm/issues/63158)). Without it, the draft model adds latency instead of throughput.
+2. **Pipeline parallelism × speculative decoding is unsupported.** PP is the natural sharding for 16–24 cards across 2–3 nodes, but upstream (vLLM ≤ 0.15, documented) disables speculative decoding under PP, and the DSpark-over-PP question is still open ([vllm-project/vllm#63158](https://github.com/vllm-project/vllm/issues/63158)). Without it, the draft model adds latency instead of throughput.
 3. **bf16 KV caps the pool.** bf16 KV cache holds ~1.38M tokens cluster-wide — the ceiling on concurrency before any tuning starts.
 
 | | Official MXFP4 path | This repo (k31q v2) |
@@ -44,6 +46,15 @@ Three upstream gaps stack up when you try to serve Kimi-K3-class MoE (93 layers,
 | Max context | — | **393,216 tokens** |
 
 ![Cluster topology](assets/architecture.svg)
+
+### Production evolution
+
+| Phase | Topology | Period | Role |
+|---|---|---|---|
+| Tuning campaign | TP8×PP2, 2 nodes, **16 GPUs** | Dec 16 → Dec 21 | every A/B number in this README (205→268, 360→509–515) was measured here |
+| **Current production** | TP8×PP3, 3 nodes, **24 GPUs**, layer split 39/39/15 | Dec 21 → now | live serving; long-context TTFT (64K 22.3 s / 262K 62.9 s) measured here |
+
+The extra node buys KV-pool headroom (20 GiB × 24) for the 20-way steady workload; the same patch set and the same tuning recipe serve both configs unchanged.
 
 ## 2 · The missing pieces
 
