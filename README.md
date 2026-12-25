@@ -20,7 +20,7 @@ All numbers below are the **24-GPU production config** (TP8×PP3, 3 nodes, layer
 
 | Metric | Value (24-GPU production) |
 |---|---|
-| Single-stream decode | **35.7 tok/s** · median TTFT **1.5 s** |
+| Single-stream decode | **35.7 tok/s** short-prompt (DFlash2) · peak **64.8 tok/s** per-request decode @128K context |
 | Aggregate, 16-way (peak) | **118.4 tok/s** output / **633 tok/s** total (in+out) |
 | Aggregate, 20-way steady | **115.2 / 616 tok/s** · median TTFT 2.7 s |
 | Long context | **393K** — needle-verified @ 384K |
