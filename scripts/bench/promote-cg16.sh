@@ -3,7 +3,7 @@ set -uo pipefail
 LOG=/mnt/nvme/k31-gpu-latency-20261214/evidence/iter5-20261217
 MULTI=/mnt/nvme/k31-recipe/multinode
 CAND=tp8_pp2_2xa800_384k_fp8_dspark_s16_mbt6144_ret_cg16.env
-PEER=root@10.0.1.6
+PEER=root@192.0.2.12
 log(){ echo "[$(date -Iseconds)] $*" >> "$LOG/promote.log"; }
 hc(){ curl -s -o /dev/null -w "%{http_code}" --max-time 5 http://127.0.0.1:8100/health; }
 ports_free(){ ! ss -tlnp 2>/dev/null | grep -qE ":8100 |:29541 "; }

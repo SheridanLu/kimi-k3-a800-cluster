@@ -8,7 +8,7 @@ MULTI="$RECIPE/multinode"
 LAYOUT_REL="multinode/layouts/tp8_pp2_2xa800_384k_fp8_dspark_s16_mbt8192.env"
 BASE_LAYOUT_REL="multinode/layouts/tp8_pp2_2xa800_384k_fp8_dspark.env"
 OUT="/mnt/nvme/k31-gpu-latency-20261214/evidence/exp4-s16-mbt8192"
-PEER="root@10.0.1.6"
+PEER="root@192.0.2.12"
 PORT=8100
 C_N0="k31-s16-mbt8192-n0"
 C_N1="k31-s16-mbt8192-n1"
@@ -68,7 +68,7 @@ done
 [[ -z "$HEALTH_OK" ]] && { log "CANDIDATE_HEALTH_TIMEOUT"; save_logs; exit 1; }
 log "CANDIDATE_HEALTH_200"
 
-iptables -I INPUT 1 -p tcp --dport "$PORT" -s 10.0.1.0/24 -j ACCEPT
+iptables -I INPUT 1 -p tcp --dport "$PORT" -s 192.0.2.0/24 -j ACCEPT
 iptables -I INPUT 2 -p tcp --dport "$PORT" -s 127.0.0.0/8 -j ACCEPT
 iptables -I INPUT 3 -p tcp --dport "$PORT" -j DROP
 log "EXT_BLOCK_APPLIED"

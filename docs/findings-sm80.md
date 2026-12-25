@@ -20,7 +20,7 @@ repeating dead ends.
 ## 2. Transfer between nodes
 
 - Disks are **not** shared; there is no NFS/Lustre. Each node needs its own copy.
-- `10.0.1.0/24` (`bond0`, 25 GbE) is the working inter-node path.
+- `192.0.2.0/24` (`bond0`, 25 GbE) is the working inter-node path.
 - Single-stream `rsync` over SSH measured ~256 MB/s. Four parallel `dd | ssh`
   streams measured ~2048 MB/s, so the single-stream limit was SSH, not the link.
   Final transfer used `xargs -P 8 rsync` per file with `-c aes128-gcm@openssh.com`.
@@ -90,9 +90,9 @@ the bootstrap port and NCCL's ephemeral range, so per-node rules were added scop
 the internal subnet:
 
 ```bash
-iptables -I INPUT 1 -s 10.0.1.0/24 -p tcp --dport 20000:20100 -j ACCEPT
-iptables -I INPUT 2 -s 10.0.1.0/24 -p tcp --dport 32768:60999 -j ACCEPT
-iptables -I INPUT 3 -s 10.0.1.0/24 -p udp --dport 32768:60999 -j ACCEPT
+iptables -I INPUT 1 -s 192.0.2.0/24 -p tcp --dport 20000:20100 -j ACCEPT
+iptables -I INPUT 2 -s 192.0.2.0/24 -p tcp --dport 32768:60999 -j ACCEPT
+iptables -I INPUT 3 -s 192.0.2.0/24 -p udp --dport 32768:60999 -j ACCEPT
 ```
 
 These are runtime rules only (not persisted) and are scoped to the internal subnet.

@@ -8,7 +8,7 @@ MULTI="$RECIPE/multinode"
 LAYOUT_REL="multinode/layouts/tp8_pp2_2xa800_384k_fp8_dspark_s16.env"
 BASE_LAYOUT_REL="multinode/layouts/tp8_pp2_2xa800_384k_fp8_dspark.env"
 OUT="/mnt/nvme/k31-gpu-latency-20261214/evidence/exp2-socket-s16"
-PEER="root@10.0.1.6"
+PEER="root@192.0.2.12"
 PORT=8100
 CONTAINER_N0="k31-socket-s16-n0"
 CONTAINER_N1="k31-socket-s16-n1"
@@ -73,7 +73,7 @@ done
 log "CANDIDATE_HEALTH_200"
 
 # 5. block external traffic
-iptables -I INPUT 1 -p tcp --dport "$PORT" -s 10.0.1.0/24 -j ACCEPT
+iptables -I INPUT 1 -p tcp --dport "$PORT" -s 192.0.2.0/24 -j ACCEPT
 iptables -I INPUT 2 -p tcp --dport "$PORT" -s 127.0.0.0/8 -j ACCEPT
 iptables -I INPUT 3 -p tcp --dport "$PORT" -j DROP
 log "EXT_BLOCK_APPLIED"

@@ -35,7 +35,7 @@ grep -E "TAG=|RETENTION|MAX_BATCHED|KVGIB" "$LAYOUTS/$CAND" | tee -a "$LOG/promo
 
 # 3. DRYRUN.
 cd /mnt/nvme/k31-recipe/multinode
-DRYRUN=1 bash node.sh "layouts/$CAND" 0 10.0.1.5 bond0 0,1,2,3,4,5,6,7 160 > "$LOG/dryrun-r0.txt" 2>&1 \
+DRYRUN=1 bash node.sh "layouts/$CAND" 0 192.0.2.11 bond0 0,1,2,3,4,5,6,7 160 > "$LOG/dryrun-r0.txt" 2>&1 \
   && grep -oE "(max-num-batched-tokens|prefix-cache-retention-interval|kv-cache-dtype)[ =]*[0-9a-z_]+" "$LOG/dryrun-r0.txt" | tee -a "$LOG/promote.log" || { log "DRYRUN_FAILED"; exit 1; }
 log "DRYRUN_OK"
 
@@ -48,7 +48,7 @@ log "PROD_DOWN"
 # Belt and braces: down.sh only removes ITS TAG; kill both known TAGs' leftovers
 # on both nodes so no ghost keeps the ports.
 docker rm -f k31-${RUN_TAG}-n0 k31-${CAND_TAG}-n0 2>/dev/null
-ssh -o ConnectTimeout=8 root@10.0.1.6 "docker rm -f k31-${RUN_TAG}-n1 k31-${CAND_TAG}-n1" 2>/dev/null
+ssh -o ConnectTimeout=8 root@192.0.2.12 "docker rm -f k31-${RUN_TAG}-n1 k31-${CAND_TAG}-n1" 2>/dev/null
 log "ORPHANS_CLEANED"
 ports_free(){
   for p in 8100 29541; do
@@ -62,7 +62,7 @@ if ! ports_free; then
   log "PORTS_STILL_HELD aborting"; cat "$LOG/port-stuck.txt" | tee -a "$LOG/promote.log"; exit 1
 fi
 log "PORTS_8100_29541_FREE"
-ssh -o ConnectTimeout=8 root@10.0.1.6 'for i in $(seq 1 90); do ss -tlnp 2>/dev/null | grep -qE ":8100 |:29541 " || break; sleep 2; done; ss -tlnp 2>/dev/null | grep -E ":8100 |:29541 " || echo PEER_PORTS_FREE' > "$LOG/peer-ports.txt" 2>&1
+ssh -o ConnectTimeout=8 root@192.0.2.12 'for i in $(seq 1 90); do ss -tlnp 2>/dev/null | grep -qE ":8100 |:29541 " || break; sleep 2; done; ss -tlnp 2>/dev/null | grep -E ":8100 |:29541 " || echo PEER_PORTS_FREE' > "$LOG/peer-ports.txt" 2>&1
 grep -q PEER_PORTS_FREE "$LOG/peer-ports.txt" || { log "PEER_PORTS_STILL_HELD aborting"; exit 1; }
 log "PEER_PORTS_FREE"
 
@@ -70,7 +70,7 @@ log "PEER_PORTS_FREE"
 if ! bash up.sh "multinode/layouts/$CAND" > "$LOG/up.log" 2>&1; then
   log "UP_FAILED restoring exp3 config"
   docker rm -f k31-${CAND_TAG}-n0 2>/dev/null
-  ssh -o ConnectTimeout=8 root@10.0.1.6 "docker rm -f k31-${CAND_TAG}-n1" 2>/dev/null
+  ssh -o ConnectTimeout=8 root@192.0.2.12 "docker rm -f k31-${CAND_TAG}-n1" 2>/dev/null
   bash up.sh "multinode/layouts/$RUNNING" >> "$LOG/up.log" 2>&1
   systemctl start k31-watchdog.timer
   exit 1
@@ -78,15 +78,15 @@ fi
 log "CANDIDATE_UP"
 for i in $(seq 1 60); do
   S0=$(docker inspect k31-${CAND_TAG}-n0 --format '{{.State.Status}}' 2>/dev/null)
-  S1=$(ssh -o ConnectTimeout=8 root@10.0.1.6 "docker inspect k31-${CAND_TAG}-n1 --format '{{.State.Status}}' 2>/dev/null")
+  S1=$(ssh -o ConnectTimeout=8 root@192.0.2.12 "docker inspect k31-${CAND_TAG}-n1 --format '{{.State.Status}}' 2>/dev/null")
   [[ $S0 == running && $S1 == running ]] && break
   sleep 2
 done
 S0=$(docker inspect k31-${CAND_TAG}-n0 --format '{{.State.Status}}' 2>/dev/null)
-S1=$(ssh -o ConnectTimeout=8 root@10.0.1.6 "docker inspect k31-${CAND_TAG}-n1 --format '{{.State.Status}}' 2>/dev/null")
+S1=$(ssh -o ConnectTimeout=8 root@192.0.2.12 "docker inspect k31-${CAND_TAG}-n1 --format '{{.State.Status}}' 2>/dev/null")
 if [[ $S0 != running || $S1 != running ]]; then
   docker logs k31-${CAND_TAG}-n0 > "$LOG/ret-n0-crash.log" 2>&1
-  ssh -o ConnectTimeout=8 root@10.0.1.6 "docker logs k31-${CAND_TAG}-n1" > "$LOG/ret-n1-crash.log" 2>&1
+  ssh -o ConnectTimeout=8 root@192.0.2.12 "docker logs k31-${CAND_TAG}-n1" > "$LOG/ret-n1-crash.log" 2>&1
   log "CANDIDATE_NOT_RUNNING n0=$S0 n1=$S1 crash logs saved"
   exit 1
 fi
@@ -107,7 +107,7 @@ log "BENCH_END rc=$?"
 
 # 7. Restore exp3 config: kill ret TAG first (down.sh won't match it), then up.
 docker rm -f k31-${CAND_TAG}-n0 2>/dev/null
-ssh -o ConnectTimeout=8 root@10.0.1.6 "docker rm -f k31-${CAND_TAG}-n1" 2>/dev/null
+ssh -o ConnectTimeout=8 root@192.0.2.12 "docker rm -f k31-${CAND_TAG}-n1" 2>/dev/null
 for i in $(seq 1 90); do ports_free && break; sleep 2; done
 bash up.sh "multinode/layouts/$RUNNING" > "$LOG/restore-up.log" 2>&1
 for i in $(seq 1 120); do [[ $(hc) == 200 ]] && break; sleep 5; done

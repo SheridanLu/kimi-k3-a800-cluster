@@ -53,4 +53,4 @@ grep -n "^LAYOUT_REL" /usr/local/sbin/k31-watchdog.sh | tee -a "$LOG/promote.log
 # 6. Re-enable watchdog.
 systemctl start k31-watchdog.timer
 [[ $(systemctl is-active k31-watchdog.timer) == active ]] || { log "WATCHDOG_START_FAILED"; exit 1; }
-log "PROMOTE_COMPLETE $(docker inspect k31-s16-mbt6144-n0 --format '{{.State.Status}} restarts={{.RestartCount}}') $(docker inspect k31-s16-mbt6144-n1 --format '{{.State.Status}}' 2>/dev/null || ssh -o ConnectTimeout=8 root@10.0.1.6 "docker inspect k31-s16-mbt6144-n1 --format '{{.State.Status}}'")"
+log "PROMOTE_COMPLETE $(docker inspect k31-s16-mbt6144-n0 --format '{{.State.Status}} restarts={{.RestartCount}}') $(docker inspect k31-s16-mbt6144-n1 --format '{{.State.Status}}' 2>/dev/null || ssh -o ConnectTimeout=8 root@192.0.2.12 "docker inspect k31-s16-mbt6144-n1 --format '{{.State.Status}}'")"

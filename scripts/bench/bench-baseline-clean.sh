@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Clean baseline benchmark: block external traffic to 8100, run bench, unblock.
-# Keeps 10.0.1.0/24 (cluster) and loopback; drops all other sources.
+# Keeps 192.0.2.0/24 (cluster) and loopback; drops all other sources.
 set -uo pipefail
 
 OUT="/mnt/nvme/k31-gpu-latency-20261214/evidence/baseline-original"
@@ -18,7 +18,7 @@ API_KEY=$(grep -o "\-\-api-key [^ ]*" "$LAYOUT" | head -1 | awk '{print $2}')
 cleanup() {
   iptables -D INPUT -p tcp --dport "$PORT" -j DROP 2>/dev/null
   iptables -D INPUT -p tcp --dport "$PORT" -s 127.0.0.0/8 -j ACCEPT 2>/dev/null
-  iptables -D INPUT -p tcp --dport "$PORT" -s 10.0.1.0/24 -j ACCEPT 2>/dev/null
+  iptables -D INPUT -p tcp --dport "$PORT" -s 192.0.2.0/24 -j ACCEPT 2>/dev/null
   systemctl start k31-watchdog.timer
   log "CLEANUP_DONE watchdog=$(systemctl is-active k31-watchdog.timer) ext_block=removed"
 }
@@ -31,7 +31,7 @@ systemctl stop k31-watchdog.timer
 log "WATCHDOG_STOPPED"
 
 # 2. block external traffic to 8100 (allow loopback + cluster subnet)
-iptables -I INPUT 1 -p tcp --dport "$PORT" -s 10.0.1.0/24 -j ACCEPT
+iptables -I INPUT 1 -p tcp --dport "$PORT" -s 192.0.2.0/24 -j ACCEPT
 iptables -I INPUT 2 -p tcp --dport "$PORT" -s 127.0.0.0/8 -j ACCEPT
 iptables -I INPUT 3 -p tcp --dport "$PORT" -j DROP
 log "EXT_BLOCK_APPLIED rules:"

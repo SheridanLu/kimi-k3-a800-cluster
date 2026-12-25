@@ -19,11 +19,11 @@ log "WATCHDOG_STOPPED"
 bash down.sh "multinode/layouts/$RUNNING" > "$LOG/down.log" 2>&1
 log "PROD_DOWN"
 docker rm -f k31-s16-mbt6144-n0 k31-${TARGET_TAG}-n0 2>/dev/null
-ssh -o ConnectTimeout=8 root@10.0.1.6 "docker rm -f k31-s16-mbt6144-n1 k31-${TARGET_TAG}-n1" 2>/dev/null
+ssh -o ConnectTimeout=8 root@192.0.2.12 "docker rm -f k31-s16-mbt6144-n1 k31-${TARGET_TAG}-n1" 2>/dev/null
 ports_free(){ ! (ss -tlnp 2>/dev/null | grep -qE ":8100 |:29541 "); }
 for i in $(seq 1 90); do ports_free && break; sleep 2; done
 ports_free || { log "PORTS_STILL_HELD aborting"; exit 1; }
-ssh -o ConnectTimeout=8 root@10.0.1.6 'for i in $(seq 1 90); do ss -tlnp 2>/dev/null | grep -qE ":8100 |:29541 " || break; sleep 2; done; ss -tlnp 2>/dev/null | grep -E ":8100 |:29541 " || echo PEER_PORTS_FREE' > "$LOG/peer-ports.txt" 2>&1
+ssh -o ConnectTimeout=8 root@192.0.2.12 'for i in $(seq 1 90); do ss -tlnp 2>/dev/null | grep -qE ":8100 |:29541 " || break; sleep 2; done; ss -tlnp 2>/dev/null | grep -E ":8100 |:29541 " || echo PEER_PORTS_FREE' > "$LOG/peer-ports.txt" 2>&1
 grep -q PEER_PORTS_FREE "$LOG/peer-ports.txt" || { log "PEER_PORTS_STILL_HELD aborting"; exit 1; }
 log "PORTS_FREE_BOTH_NODES"
 
@@ -31,7 +31,7 @@ log "PORTS_FREE_BOTH_NODES"
 if ! bash up.sh "multinode/layouts/$TARGET" > "$LOG/up.log" 2>&1; then
   log "UP_FAILED rolling back to exp3"
   docker rm -f k31-${TARGET_TAG}-n0 2>/dev/null
-  ssh -o ConnectTimeout=8 root@10.0.1.6 "docker rm -f k31-${TARGET_TAG}-n1" 2>/dev/null
+  ssh -o ConnectTimeout=8 root@192.0.2.12 "docker rm -f k31-${TARGET_TAG}-n1" 2>/dev/null
   bash up.sh "multinode/layouts/$RUNNING" >> "$LOG/up.log" 2>&1
   systemctl start k31-watchdog.timer
   exit 1

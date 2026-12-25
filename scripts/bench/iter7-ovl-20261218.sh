@@ -14,7 +14,7 @@ RUNNING=tp8_pp2_2xa800_384k_fp8_dspark_s16_mbt6144_ret_cg16.env
 RESTORE_TO=tp8_pp2_2xa800_384k_fp8_dspark_s16_mbt6144_ret_cg16.env
 CAND=tp8_pp2_2xa800_384k_fp8_dspark_s16_mbt6144_ret_cg16_ovl.env
 TAG=s16-mbt6144-ret-cg16-ovl
-PEER=root@10.0.1.6
+PEER=root@192.0.2.12
 mkdir -p "$LOG"
 log(){ echo "[$(date -Iseconds)] $*" | tee -a "$LOG/driver.log"; }
 hc(){ curl -s -o /dev/null -w "%{http_code}" --max-time 5 http://127.0.0.1:8100/health; }
@@ -49,13 +49,13 @@ peer_container_running(){
   return 1
 }
 block_external(){
-  iptables -I INPUT 1 -s 10.0.1.0/24 -j ACCEPT -m comment --comment iter7-ovl
+  iptables -I INPUT 1 -s 192.0.2.0/24 -j ACCEPT -m comment --comment iter7-ovl
   iptables -I INPUT 2 -i lo -j ACCEPT -m comment --comment iter7-ovl
   iptables -I INPUT 3 -p tcp --dport 8100 -j DROP -m comment --comment iter7-ovl
   log "EXTERNAL_TRAFFIC_BLOCKED"
 }
 unblock_external(){
-  while iptables -D INPUT -s 10.0.1.0/24 -j ACCEPT -m comment --comment iter7-ovl 2>/dev/null; do :; done
+  while iptables -D INPUT -s 192.0.2.0/24 -j ACCEPT -m comment --comment iter7-ovl 2>/dev/null; do :; done
   while iptables -D INPUT -i lo -j ACCEPT -m comment --comment iter7-ovl 2>/dev/null; do :; done
   while iptables -D INPUT -p tcp --dport 8100 -j DROP -m comment --comment iter7-ovl 2>/dev/null; do :; done
   log "EXTERNAL_TRAFFIC_RESTORED rules_left=$(iptables-save | grep -c iter7-ovl)"
