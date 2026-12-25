@@ -1,0 +1,1265 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/speculative/dflash_worker_v2.py.orig-dflash	2026-12-03 02:28:53.277668608 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/speculative/dflash_worker_v2.py	2026-12-04 02:45:19.443017428 +0800
+@@ -1,5 +1,6 @@
+ import logging
+ import math
++import os
+ from dataclasses import replace
+ from typing import List, Optional
+ 
+@@ -14,7 +15,7 @@
+     _prepare_dflash_draft_block_unchecked,
+ )
+ from sglang.srt.configs.hybrid_arch import mambaish_config
+-from sglang.srt.distributed import get_tp_group
++from sglang.srt.distributed import get_pp_group, get_tp_group
+ from sglang.srt.distributed.parallel_state_wrapper import ParallelState
+ from sglang.srt.environ import envs
+ from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+@@ -28,7 +29,7 @@
+     ForwardMode,
+     compute_position,
+ )
+-from sglang.srt.runtime_context import get_exec, get_schedule
++from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+@@ -65,6 +66,66 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++# --- DFLASH verify probe (r33 diagnostic; env-gated, zero behavior change) ---
++_DFLASH_PROBE = os.environ.get("SGLANG_DFLASH_PROBE", "0") == "1"
++
++# --- r49 buftrace probe (diagnostic; env-gated, zero behavior change) ---
++# Three-way timing reconciliation of the shared verify logits buffer:
++#   replay_done (runner) -> accept_pre -> accept_post (here).
++# accept_pre != replay_done (same ptr)  => next step's replay overwrote the
++# buffer before accept read it (r48 hypothesis 2: cross-step overwrite).
++# accept_post != accept_pre             => concurrent write during accept.
++_R49_BUFTRACE_N = {"accept_pre": 0, "accept_post": 0}
++
++
++def _r49_buftrace(phase, logits):
++    if _R49_BUFTRACE_N[phase] >= 8:
++        return
++    _R49_BUFTRACE_N[phase] += 1
++    try:
++        n = min(5, int(logits.shape[0]))
++        sums = [float(v) for v in logits[:n].float().sum(dim=1).tolist()]
++        msg = (
++            "phase=" + phase
++            + " pid=" + str(os.getpid())
++            + " ptr=" + str(int(logits.data_ptr()))
++            + " rows0-4sum=" + str(sums)
++        )
++    except Exception as exc:
++        msg = "phase=" + phase + " fmt-error err=" + repr(exc)
++    logger.info("[DFLASH_PROBE] buftrace " + msg)
++# --- end r49 buftrace probe ---
++_DFLASH_PROBE_N = {
++    "prefill": 0, "draft": 0, "verify": 0,
++    "draftlogits": 0, "drafthead": 0, "draftaux": 0,
++    "draftweight": 0, "nanlayer": 0, "draftkv": 0,
++    "ctxcheck": 0, "mambachk": 0,
++    # r47b buffer-cursor probes
++    "vpos": 0, "vlogits": 0,
++}
++
++
++def _dflash_probe_log(kind, limit, msg, *args):
++    # fix38: probes call .item()/.cpu() (device syncs) which crash CUDA graph
++    # capture; stay silent while a graph is being captured.
++    if torch.cuda.is_current_stream_capturing():
++        return
++    _DFLASH_PROBE_N[kind] += 1
++    n = _DFLASH_PROBE_N[kind]
++    if n <= limit:
++        logger.info("[DFLASH_PROBE] %s#%d " + msg, kind, n, *args)
++
++
++def _dflash_probe_active():
++    """fix38: probe gate for call sites that build probe tensors inline.
++    False during CUDA graph capture so probe code never runs inside a graph."""
++    return _DFLASH_PROBE and not torch.cuda.is_current_stream_capturing()
++# --- end DFLASH verify probe ---
++
++# Cross-rank scheduler-agreement assertions for --enable-spec-pp. Forces a
++# sync, so it is opt-in.
++_PP_DEBUG_CHECK = envs.SGLANG_SPEC_PP_DEBUG_CHECK.get()
++
+ _FusedKVMaterializeHelper = None
+ 
+ 
+@@ -232,6 +293,11 @@
+                     model_block_size,
+                 )
+         self.speculative_num_draft_tokens = int(self.block_size)
++        # fix40: propagate the resolved block size into the draft convolutions
++        # (their position indexing depends on it; main-tree parity).
++        _set_bs = getattr(self.draft_model, "set_block_size", None)
++        if _set_bs is not None:
++            _set_bs(self.block_size)
+ 
+         self._mask_token = draft_config.mask_token
+         self._mask_token_id_override = draft_config.mask_token_id
+@@ -310,6 +376,32 @@
+         self._out_tokens_bufs: List[torch.Tensor] = []
+         self._new_seq_lens_bufs: List[torch.Tensor] = []
+ 
++        # --- Pipeline parallelism (see --enable-spec-pp).
++        #
++        # The draft runs on PP rank 0. That is forced by ordering, not by
++        # preference: the draft block's KV slots come from *this* step's
++        # allocation, and only the rank that is about to launch the step has
++        # them. Rank 0 also owns `embed_tokens`, which the noise embedding
++        # needs.
++        #
++        # What rank 0 lacks is `lm_head` (last rank) and the auxiliary target
++        # hidden states (complete only on the last rank). So:
++        #   - `lm_head` is replicated onto rank 0 once, at init;
++        #   - the last rank projects the aux hidden through the draft's
++        #     `fc`/`hidden_norm` (K x hidden_size -> hidden_size) and ships
++        #     `spec_ctx_hidden` back over the existing last->0 output edge;
++        #     rank 0 writes it into the draft KV cache when it arrives.
++        self._pp_enabled = get_parallel().pp_group.world_size > 1
++        self._pp_lm_head_replica = None
++        self._pp_group = None
++        self._pp_is_first = True
++        self._pp_is_last = True
++        if self._pp_enabled:
++            self._pp_group = get_pp_group()
++            self._pp_is_first = self._pp_group.is_first_rank
++            self._pp_is_last = self._pp_group.is_last_rank
++            self._pp_lm_head_replica = self._build_pp_lm_head_replica()
++
+     @property
+     def draft_worker(self):
+         # DFLASH drives the draft model through a plain TpModelWorker: the
+@@ -358,6 +450,9 @@
+         capture_decode_cuda_graph = (
+             get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+         )
++        if self._pp_enabled and not self._pp_is_first:
++            # Only PP rank 0 ever runs the draft model.
++            capture_decode_cuda_graph = False
+         if is_cuda() and capture_decode_cuda_graph:
+             available_mem = get_available_gpu_memory(self.device, self.gpu_id)
+             if available_mem < 1.0:
+@@ -1083,6 +1178,7 @@
+         positions: torch.Tensor,
+         cache_loc_2d: Optional[torch.Tensor] = None,
+         commit_lens: Optional[torch.Tensor] = None,
++        pre_projected: bool = False,
+     ) -> None:
+         """Materialize target context features into the draft KV cache at explicit slots.
+ 
+@@ -1159,7 +1255,11 @@
+                 commit_lens = commit_lens.to(torch.int32)
+ 
+         with torch.inference_mode():
+-            ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
++            ctx_hidden = (
++                target_hidden
++                if pre_projected
++                else self.draft_model.project_target_hidden(target_hidden)
++            )
+ 
+             if cache_loc_2d is not None:
+                 bs = int(commit_lens.shape[0])
+@@ -1188,11 +1288,22 @@
+                         self._use_fused_kv_materialize = False
+                         self._fused_kv_helper = None
+ 
++                from sglang.srt.models.dflash import DFlashMLAAttention
++
+                 for layer in self.draft_model.layers:
+                     attn = layer.self_attn
+                     layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(
+                         layer, ctx_hidden
+                     )
++                    if isinstance(attn, DFlashMLAAttention):
++                        attn.write_context_kv(
++                            pool=self.draft_model_runner.token_to_kv_pool,
++                            positions=positions,
++                            hidden_states=layer_ctx_hidden,
++                            cache_loc_2d=cache_loc_2d,
++                            commit_lens=commit_lens,
++                        )
++                        continue
+                     k, v = attn.kv_proj_only(layer_ctx_hidden)
+                     k = attn.apply_k_norm(k)
+                     k = attn.apply_k_rope(positions, k)
+@@ -1238,11 +1349,21 @@
+         ctx_positions: torch.Tensor,
+         ctx_cache_loc: torch.Tensor,
+     ) -> None:
++        from sglang.srt.models.dflash import DFlashMLAAttention
++
+         for layer in self.draft_model.layers:
+             attn = layer.self_attn
+             layer_ctx_hidden = self.draft_model.prepare_context_hidden_for_kv(
+                 layer, ctx_hidden
+             )
++            if isinstance(attn, DFlashMLAAttention):
++                attn.write_context_kv(
++                    pool=self.draft_model_runner.token_to_kv_pool,
++                    positions=ctx_positions,
++                    hidden_states=layer_ctx_hidden,
++                    cache_loc=ctx_cache_loc,
++                )
++                continue
+             if _is_npu:
+                 _, k, v = attn.forward_prepare_npu(ctx_positions, layer_ctx_hidden)
+             else:
+@@ -1441,7 +1562,12 @@
+         batch: ScheduleBatch,
+         on_publish=None,
+         grammar_barrier=None,
++        pp_proxy_tensors=None,
+     ) -> GenerationBatchResult:
++        if self._pp_enabled:
++            return self._pp_forward_batch_generation(
++                batch, pp_proxy_tensors=pp_proxy_tensors, on_publish=on_publish
++            )
+         self._validate_phase1_sampling_support(batch)
+ 
+         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+@@ -1698,6 +1824,22 @@
+             if draft_hidden is None:
+                 raise RuntimeError("DFLASH draft model returned no hidden states.")
+             draft_hidden = draft_hidden.view(bs, int(self.block_size), -1)
++            if _dflash_probe_active():
++                _dh = draft_hidden[:, 1:, :].float()
++                _dflash_probe_log(
++                    "draft", 8,
++                    "draftblk bs=%s absmax=%s mean=%s nonzero=%s block0=%s",
++                    bs, _dh.abs().max().item(), _dh.mean().item(),
++                    int((_dh != 0).sum().item()), block_ids[0].tolist(),
++                )
++            if _dflash_probe_active():
++                _dh = draft_hidden[:, 1:, :].float()
++                _dflash_probe_log(
++                    "draft", 8,
++                    "draftblk bs=%s absmax=%s mean=%s nonzero=%s block0=%s",
++                    bs, _dh.abs().max().item(), _dh.mean().item(),
++                    int((_dh != 0).sum().item()), block_ids[0].tolist(),
++                )
+             draft_next = self._greedy_sample_from_vocab_parallel_head(
+                 hidden_states=draft_hidden[:, 1:, :].reshape(
+                     -1, draft_hidden.shape[-1]
+@@ -1954,3 +2096,1013 @@
+             routed_experts_output=target_out.routed_experts_output,
+             indexer_topk_output=target_out.indexer_topk_output,
+         )
++
++    # ------------------------------------------------------------------
++    # Pipeline parallelism (--enable-spec-pp)
++    # ------------------------------------------------------------------
++    # Per-microbatch message layout:
++    #
++    #   proxy edge (0 -> 1 -> ... -> last), next to hidden_states/residual:
++    #     spec_draft_token       [bs, block_size]      int64
++    #
++    #   output edge (last -> 0 -> 1 -> ... ), next to next_token_ids:
++    #     spec_commit_lens       [bs]                  int32
++    #     spec_new_seq_lens      [bs]                  int64
++    #     spec_bonus_tokens      [bs]                  int64
++    #     spec_ctx_hidden        [num_tokens, hidden]  popped by rank 0
++    #
++    # Only `draft_token` travels: it is the one thing a rank cannot derive on
++    # its own. Positions and KV slots are recomputed per rank from that rank's
++    # own req_to_token -- taking rank 0's copy is actively wrong.
++    #
++    # Everything that crosses a step boundary is cloned: the draft block
++    # scratch buffers are shared by every microbatch in flight and the sends
++    # are not ordered against the next microbatch's writes.
++    _PP_PROXY_SPEC_KEYS = ("spec_draft_token",)
++
++    def _build_pp_lm_head_replica(self):
++        """Replicate the target `lm_head` onto PP rank 0 for the draft's sampling.
++
++        Sent last->first over the PP group instead of re-read from the
++        checkpoint: the PP group pairs ranks that share a tp_rank, so rank 0
++        receives exactly the vocab shard its own TP rank would have loaded.
++        Middle ranks do not participate and pay nothing.
++
++        This runs before `alloc_memory_pool`, so the extra weight is already
++        accounted for when the KV pool is profiled (and PP min-reduces the
++        resulting token capacity across ranks).
++        """
++        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
++
++        pp_group = self._pp_group
++        target_model = self._target_worker.model_runner.model
++        device_group = pp_group.device_group
++        first_global, last_global = pp_group.ranks[0], pp_group.ranks[-1]
++
++        if pp_group.is_last_rank:
++            head = getattr(target_model, "lm_head", None)
++            weight = getattr(head, "weight", None)
++            if weight is None:
++                raise RuntimeError(
++                    "--enable-spec-pp needs a dense target lm_head weight to "
++                    "replicate onto PP rank 0."
++                )
++            torch.distributed.send(
++                weight.data.contiguous(), dst=first_global, group=device_group
++            )
++            return None
++
++        if not pp_group.is_first_rank:
++            return None
++
++        text_config = self._target_worker.model_runner.model_config.hf_text_config
++        replica = ParallelLMHead(
++            int(text_config.vocab_size),
++            int(text_config.hidden_size),
++            quant_config=None,
++            use_attn_tp_group=get_parallel().enable_dp_lm_head,
++            prefix="pp_spec_lm_head",
++        ).to(device=self.device, dtype=self._target_worker.model_runner.dtype)
++        torch.distributed.recv(replica.weight.data, src=last_global, group=device_group)
++        return replica
++
++    def _draft_lm_head(self):
++        """The head the draft samples through.
++
++        Under PP the draft runs on rank 0, which owns no `lm_head`; use the
++        replica built at init instead of the model's `PPMissingLayer`.
++        """
++        if self._pp_lm_head_replica is not None:
++            return self._pp_lm_head_replica
++        target_model = self._target_worker.model_runner.model
++        return getattr(target_model, "lm_head", None)
++
++    @property
++    def pp_spec_enabled(self) -> bool:
++        """True when this worker is running the --enable-spec-pp code path."""
++        return self._pp_enabled
++
++    def pp_rebuild_next_draft_input(
++        self, *, bonus_tokens: torch.Tensor, new_seq_lens: torch.Tensor
++    ) -> DFlashDraftInputV2:
++        """Rebuild the next step's draft state on a rank that never ran accept."""
++        return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
++
++    def _pp_forward_batch_generation(
++        self,
++        batch: ScheduleBatch,
++        *,
++        pp_proxy_tensors=None,
++        on_publish=None,
++    ) -> GenerationBatchResult:
++        if batch.has_grammar:
++            raise NotImplementedError(
++                "--enable-spec-pp does not support grammar-constrained decoding yet."
++            )
++        if batch.forward_mode.is_idle():
++            raise NotImplementedError(
++                "--enable-spec-pp does not support idle batches (DP attention) yet."
++            )
++        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
++            return self._pp_forward_prefill(batch, pp_proxy_tensors, on_publish)
++        return self._pp_forward_verify(batch, pp_proxy_tensors, on_publish)
++
++    def _pp_relay_proxy_spec_keys(self, result, incoming) -> None:
++        """Keep the spec keys travelling forward past a middle rank.
++
++        The target model rebuilds its proxy dict from scratch, so anything the
++        spec step added has to be re-attached on the way out.
++        """
++        proxy = result.pp_hidden_states_proxy_tensors
++        if proxy is None or incoming is None:
++            return
++        for key in self._PP_PROXY_SPEC_KEYS:
++            proxy.tensors.setdefault(key, incoming[key])
++
++    def _pp_forward_prefill(
++        self, batch: ScheduleBatch, pp_proxy_tensors, on_publish
++    ) -> GenerationBatchResult:
++        if batch.extend_lens is None or batch.prefix_lens is None:
++            raise RuntimeError(
++                "DFLASH expected extend_lens / prefix_lens to be populated in extend "
++                "mode, but got None."
++            )
++        if batch.out_cache_loc is None:
++            raise RuntimeError("DFLASH prefill expected out_cache_loc, but got None.")
++
++        if self._pp_is_first:
++            # Rank 0 performs the draft-KV write once the last rank ships the
++            # projected features back, so it is the only rank that needs the
++            # slot/position layout of this prefill.
++            device = self.device
++            ctx_lens = torch.tensor(batch.extend_lens, dtype=torch.int32, device=device)
++            draft_prefix_lens = torch.tensor(
++                batch.prefix_lens, dtype=torch.int32, device=device
++            )
++            positions, _ = compute_position(
++                self.model_runner.prefill_attention_backend_str,
++                draft_prefix_lens,
++                ctx_lens,
++                int(sum(batch.extend_lens)),
++            )
++            batch.pp_spec_ctx_positions = positions
++            batch.pp_spec_ctx_cache_loc = batch.out_cache_loc
++            batch.pp_spec_ctx_cache_loc_2d = None
++
++        batch_output = self.target_worker.forward_batch_generation(
++            batch,
++            capture_hidden_mode=CaptureHiddenMode.FULL,
++            pp_proxy_tensors=pp_proxy_tensors,
++        )
++
++        if not self._pp_is_last:
++            return batch_output
++
++        logits_output, next_token_ids = (
++            batch_output.logits_output,
++            batch_output.next_token_ids,
++        )
++        batch_output.new_seq_lens = batch.seq_lens
++        if on_publish is not None:
++            on_publish(batch_output.new_seq_lens)
++        if _dflash_probe_active():
++            _dflash_probe_log(
++                "prefill", 4,
++                "bs=%d seq_lens=%s next_ids=%s lastrow_top5=%s",
++                len(batch.seq_lens), batch.seq_lens.tolist(),
++                next_token_ids.reshape(-1).tolist()[:4],
++                torch.topk(logits_output.next_token_logits[-1], k=5).indices.tolist(),
++            )
++
++        if logits_output.hidden_states is None:
++            raise RuntimeError(
++                "DFLASH requires target aux hidden capture for prefill, but got None. "
++                "Make sure the target model has DFlash layers-to-capture configured."
++            )
++        with torch.inference_mode():
++            ctx_hidden = self.draft_model.project_target_hidden(
++                logits_output.hidden_states
++            )
++        # Never leaves the GPU; the D2H in copy_to_cpu only handles small tensors.
++        logits_output.hidden_states = None
++
++        batch_output.pp_spec_tensors = {"spec_ctx_hidden": ctx_hidden}
++        batch_output.next_draft_input = self._make_next_draft_input_prefill(
++            bonus_tokens=next_token_ids,
++            seq_lens=batch.seq_lens,
++        )
++        return batch_output
++
++    def _pp_block_layout(self, batch: ScheduleBatch, bs: int):
++        """This step's verify-block positions and KV slots, computed locally.
++
++        Every rank derives these from its *own* req_to_token: the slots are the
++        ones this rank's allocator handed out, and its attention reads the same
++        table back. Taking rank 0's numbers over the wire instead would make a
++        rank write its KV at slots its own mapping does not point at, which
++        silently cross-contaminates requests.
++        """
++        block_size = int(self.block_size)
++        prefix_lens = batch.seq_lens
++        positions_2d = prefix_lens.unsqueeze(1) + self._block_pos_offsets
++        verify_out_cache_loc = assign_extend_cache_locs_func(
++            req_pool_indices=batch.req_pool_indices,
++            req_to_token=self.model_runner.req_to_token_pool.req_to_token,
++            start_offset=prefix_lens,
++            end_offset=prefix_lens + block_size,
++            batch_size=bs,
++            draft_token_num=block_size,
++            device=self.device,
++        )
++        return positions_2d, verify_out_cache_loc.view(bs, block_size)
++
++    def _pp_draft_block(
++        self,
++        batch: ScheduleBatch,
++        draft_input,
++        bs: int,
++        positions_2d: torch.Tensor,
++        verify_out_cache_loc_2d: torch.Tensor,
++    ):
++        """Rank-0-only: run the draft over the block laid out by `_pp_block_layout`.
++
++        Returns `draft_tokens [bs, block_size]`.
++        """
++        block_size = int(self.block_size)
++        lm_head = self._draft_lm_head()
++        if _dflash_probe_active():
++            _lhead_w = getattr(lm_head, "weight", None)
++            _lhead_q = getattr(lm_head, "quant_method", None)
++            _dflash_probe_log(
++                "drafthead", 8,
++                "bs=%d head_type=%s has_dense_weight=%s quant_method=%s",
++                bs, type(lm_head).__name__, _lhead_w is not None,
++                type(_lhead_q).__name__ if _lhead_q is not None else None,
++            )
++            if _lhead_w is not None:
++                # r50b: the old block materialized _lhead_w.float() (560 MiB
++                # transient) and OOMed the scheduler on memory-tight A800s.
++                # Sample-based stats only; no full-weight fp32 copy.
++                _lhead_s = _lhead_w.flatten()[:100000].float()
++                _dflash_probe_log(
++                    "drafthead", 8,
++                    "weight shape=%s dtype=%s sample100k_absmax=%s "
++                    "mean=%s first5mean=%s",
++                    tuple(_lhead_w.shape), _lhead_w.dtype,
++                    _lhead_s.abs().max().item(),
++                    _lhead_s.mean().item(),
++                    _lhead_s[:5].mean().item(),
++                )
++            else:
++                _dflash_probe_log(
++                    "drafthead", 8,
++                    "no dense weight on draft lm_head -> eager quantized-head "
++                    "sampling path",
++                )
++        if lm_head is None or not (
++            hasattr(lm_head, "weight")
++            or callable(getattr(getattr(lm_head, "quant_method", None), "apply", None))
++        ):
++            raise RuntimeError(
++                "--enable-spec-pp needs the replicated target `lm_head` to expose "
++                "either `weight` or a `quant_method` that can produce logits."
++            )
++        embed_module = self._target_worker.model_runner.model.get_input_embeddings()
++
++        block_ids = torch.full(
++            (bs, block_size),
++            int(self._mask_token_id),
++            dtype=torch.long,
++            device=self.device,
++        )
++        prefix_lens = batch.seq_lens
++        block_ids[:, 0].copy_(draft_input.bonus_tokens)
++        torch.add(prefix_lens.unsqueeze(1), self._block_pos_offsets, out=positions_2d)
++        end_offset = prefix_lens + block_size
++        verify_out_cache_loc = assign_extend_cache_locs_func(
++            req_pool_indices=batch.req_pool_indices,
++            req_to_token=self.model_runner.req_to_token_pool.req_to_token,
++            start_offset=prefix_lens,
++            end_offset=end_offset,
++            batch_size=bs,
++            draft_token_num=block_size,
++            device=self.device,
++        )
++        verify_out_cache_loc_2d.copy_(verify_out_cache_loc.view(bs, block_size))
++
++        if _dflash_probe_active():
++            # nan37 probe: draft KV pool dtype chain, one line per step.
++            _tpool = self.draft_model_runner.token_to_kv_pool
++            _kb = getattr(_tpool, "k_buffer", None)
++            _kb0 = _kb[0] if isinstance(_kb, (list, tuple)) and _kb else None
++            _dfb = self.draft_model_runner.attn_backend
++            _dflash_probe_log(
++                "draftkv", 8,
++                "pool=%s pool_dtype=%s store_dtype=%s kbuf0_dtype=%s "
++                "kbuf0_shape=%s attn_backend=%s",
++                type(_tpool).__name__,
++                str(getattr(_tpool, "dtype", None)),
++                str(getattr(_tpool, "store_dtype", None)),
++                str(_kb0.dtype) if _kb0 is not None else None,
++                tuple(_kb0.shape) if _kb0 is not None else None,
++                type(_dfb).__name__ if _dfb is not None else None,
++            )
++        noise_embedding = embed_module(block_ids)
++        if self._noise_embed_scale != 1.0:
++            noise_embedding = noise_embedding * self._noise_embed_scale
++        input_embeds = noise_embedding.view(-1, noise_embedding.shape[-1])
++        positions = positions_2d.reshape(-1)
++
++        # Unlike the non-PP path these are freshly allocated rather than carved
++        # out of the worker's scratch buffers: up to `pp_loop_size` microbatches
++        # are in flight at once, and their tensors outlive the launch that
++        # produced them (the accept result lands one PP iteration later), so a
++        # shared buffer would hand a later microbatch's rows to an earlier one.
++        seq_lens_cpu = torch.empty((bs,), dtype=torch.int32, device="cpu")
++        draft_seq_lens = prefix_lens
++        if batch.seq_lens_cpu is not None:
++            # Host bound = committed prefix + one verify block.
++            seq_lens_cpu.copy_(batch.seq_lens_cpu)
++            seq_lens_cpu.add_(block_size)
++            draft_seq_lens_sum = int(seq_lens_cpu.sum())
++        elif draft_input.reserved_seq_lens_cpu is not None:
++            seq_lens_cpu.copy_(draft_input.reserved_seq_lens_cpu)
++            draft_seq_lens_sum = int(draft_input.reserved_seq_lens_sum)
++        else:
++            seq_lens_cpu.copy_(prefix_lens.to("cpu", dtype=torch.int32))
++            draft_seq_lens_sum = int(prefix_lens.sum().item())
++
++        forward_batch = ForwardBatch(
++            forward_mode=ForwardMode.TARGET_VERIFY,
++            batch_size=bs,
++            input_ids=block_ids.flatten(),
++            req_pool_indices=batch.req_pool_indices,
++            seq_lens=draft_seq_lens,
++            out_cache_loc=verify_out_cache_loc,
++            seq_lens_sum=draft_seq_lens_sum,
++            seq_lens_cpu=seq_lens_cpu,
++            positions=positions,
++            input_embeds=input_embeds,
++            spec_algorithm=SpeculativeAlgorithm.DFLASH,
++            spec_info=self._draft_block_spec_info,
++            capture_hidden_mode=CaptureHiddenMode.NULL,
++        )
++
++        with torch.inference_mode():
++            draft_out = self.draft_model_runner.forward(forward_batch)
++        draft_logits_output = draft_out.logits_output
++
++        if _dflash_probe_active():
++            _dflash_probe_log(
++                "draftlogits", 8,
++                "branch=%s bs=%d sampler_built=%s can_run_graph=%s",
++                ("graph"
++                 if (self._draft_sampler is not None and draft_out.can_run_graph)
++                 else "eager"),
++                bs, self._draft_sampler is not None, draft_out.can_run_graph,
++            )
++
++        if self._draft_sampler is not None and draft_out.can_run_graph:
++            draft_next = self._draft_sampler.out[
++                : bs * (block_size - 1)
++            ].view(bs, block_size - 1)
++            if _dflash_probe_active():
++                _dn = draft_next[0].reshape(-1).tolist()
++                _sm = self._draft_sampler
++                _ntok = bs * (block_size - 1)
++                _dflash_probe_log(
++                    "draftlogits", 8,
++                    "graph row0=%s uniq=%d outbuf_absmax=%s outbuf_allzero=%s",
++                    _dn, len(set(_dn)),
++                    _sm.out[:_ntok].float().abs().max().item(),
++                    bool((_sm.out[:_ntok] == 0).all().item()),
++                )
++                if getattr(_sm, "local_max", None) is not None:
++                    _sm_lm = _sm.local_max[:_ntok].float()
++                    _dflash_probe_log(
++                        "draftlogits", 8,
++                        "graph in-graph max-logit absmax=%s mean=%s allzero=%s",
++                        _sm_lm.abs().max().item(), _sm_lm.mean().item(),
++                        bool((_sm_lm == 0).all().item()),
++                    )
++        else:
++            draft_hidden = draft_logits_output.hidden_states
++            if draft_hidden is None:
++                raise RuntimeError("DFLASH draft model returned no hidden states.")
++            draft_hidden = draft_hidden.view(bs, block_size, -1)
++            draft_next = self._greedy_sample_from_vocab_parallel_head(
++                hidden_states=draft_hidden[:, 1:, :].reshape(
++                    -1, draft_hidden.shape[-1]
++                ),
++                lm_head=lm_head,
++            ).view(bs, block_size - 1)
++            if _dflash_probe_active() and _DFLASH_PROBE_N["draftlogits"] < 32:
++                _dh_f = draft_hidden[:, 1:, :].float()
++                _dflash_probe_log(
++                    "draftlogits", 8,
++                    "eager hidden absmax=%s mean=%s nonzero=%s allzero=%s",
++                    _dh_f.abs().max().item(), _dh_f.mean().item(),
++                    int((_dh_f != 0).sum().item()),
++                    bool((_dh_f == 0).all().item()),
++                )
++                try:
++                    _hs1 = draft_hidden[0, 1:, :].reshape(
++                        -1, draft_hidden.shape[-1]
++                    )
++                    if _is_dense_head_weight(getattr(lm_head, "weight", None)):
++                        _lg = torch.matmul(
++                            _hs1.to(lm_head.weight.dtype), lm_head.weight.T
++                        )
++                    else:
++                        _lg = lm_head.quant_method.apply(lm_head, _hs1, None)
++                    _topv, _topi = torch.topk(_lg.float(), k=5, dim=-1)
++                    _dflash_probe_log(
++                        "draftlogits", 8,
++                        "eager logits row0_top5vals=%s row0_top5ids=%s "
++                        "logits_absmax=%s",
++                        _topv.tolist(), _topi.tolist(),
++                        _lg.float().abs().max().item(),
++                    )
++                except Exception as _probe_err:
++                    _dflash_probe_log(
++                        "draftlogits", 8,
++                        "eager logits probe failed: %r", _probe_err,
++                    )
++
++        draft_tokens = torch.empty(
++            (bs, block_size), dtype=torch.long, device=self.device
++        )
++        draft_tokens[:, 0].copy_(block_ids[:, 0])
++        draft_tokens[:, 1:].copy_(draft_next)
++        return draft_tokens
++
++    def _pp_debug_check_alignment(
++        self, batch, pp_proxy_tensors, prefix_lens, verify_out_cache_loc_2d
++    ) -> None:
++        """Assert this rank's scheduler agrees with PP rank 0 about the batch.
++
++        Every rank runs its own copy of the scheduler and allocator, so the whole
++        design rests on them staying bit-identical. If they drift, each rank
++        attends to a different request's KV and the outputs cross-contaminate --
++        which reads as a model bug, not a scheduling bug. Gated behind
++        SGLANG_SPEC_PP_DEBUG_CHECK because the comparisons force a sync.
++        """
++        tensors = pp_proxy_tensors.tensors
++        for name, mine, key in (
++            ("req_pool_indices", batch.req_pool_indices, "spec_dbg_req_pool_indices"),
++            ("seq_lens", prefix_lens, "spec_dbg_seq_lens"),
++            (
++                "verify_cache_loc",
++                verify_out_cache_loc_2d,
++                "spec_dbg_verify_cache_loc",
++            ),
++        ):
++            expected = tensors.get(key)
++            if expected is None:
++                continue
++            if mine.shape != expected.shape or not torch.equal(
++                mine, expected.to(mine.dtype)
++            ):
++                logger.error(
++                    "[spec-pp] %s diverged from PP0: mine=%s pp0=%s",
++                    name,
++                    mine.flatten()[:32].tolist(),
++                    expected.flatten()[:32].tolist(),
++                )
++
++    def _pp_snapshot_mamba_state_indices(self, bs: int) -> Optional[torch.Tensor]:
++        """Pin this microbatch's mamba slot ids for the deferred verify commit.
++
++        `forward_metadata` is transient: by the time the accept result reaches a
++        non-last rank, it already describes a later microbatch.
++        """
++        if not self._need_mamba_verify_commit:
++            return None
++        backend = getattr(
++            self.target_worker.model_runner.attn_backend, "linear_attn_backend", None
++        )
++        indices = getattr(
++            getattr(backend, "forward_metadata", None), "mamba_cache_indices", None
++        )
++        return None if indices is None else indices[:bs].clone()
++
++    def _pp_forward_verify(
++        self, batch: ScheduleBatch, pp_proxy_tensors, on_publish
++    ) -> GenerationBatchResult:
++        block_size = int(self.block_size)
++        if batch.spec_info is None:
++            batch.spec_info = DFlashDraftInputV2.create_idle_input(device=self.device)
++        draft_input = batch.spec_info
++        if not isinstance(draft_input, DFlashDraftInputV2):
++            raise RuntimeError(
++                "DFLASH spec-v2 expected DFlashDraftInputV2 state on the running batch."
++            )
++
++        bs = len(batch.seq_lens)
++        prefix_lens = batch.seq_lens
++
++        # Both are derived from state every rank owns a copy of, so each rank
++        # computes them itself; only `draft_token` has to travel.
++        positions_2d, verify_out_cache_loc_2d = self._pp_block_layout(batch, bs)
++        positions = positions_2d.reshape(-1)
++        verify_out_cache_loc = verify_out_cache_loc_2d.reshape(-1)
++
++        if _dflash_probe_active() and _DFLASH_PROBE_N["vpos"] < 8:
++            # r47b: row-source indices of the verify block (positions are the
++            # RoPE/KV row identity, out_cache_loc the flat KV write idx).
++            # Pair-duplicated positions + pair-duplicated verdicts = row-index
++            # duplication at layout/staging (fix gather offset). Clean
++            # positions + duplicated verdicts = in-graph lm_head/logits row
++            # mapping (fix shared-buffer cursor / lm_head row mapping); if the
++            # in-graph branch wins, next suspect is capture-time layout
++            # tensors not refreshed at replay (cf. upstream PR #42709).
++            _dflash_probe_log(
++                "vpos", 8,
++                "bs=%d pos[:8]=%s ocl[:8]=%s pos2d0=%s ocl2d0=%s",
++                bs, positions[:8].tolist(),
++                verify_out_cache_loc[:8].tolist(),
++                positions_2d[0].tolist(), verify_out_cache_loc_2d[0].tolist(),
++            )
++
++        if self._pp_is_first:
++            draft_tokens = self._pp_draft_block(
++                batch, draft_input, bs, positions_2d, verify_out_cache_loc_2d
++            )
++            if _dflash_probe_active():
++                _dflash_probe_log(
++                    "draft", 8,
++                    "bs=%d prefix=%s pos0=%s bonus0=%s dtokens0=%s",
++                    bs, batch.seq_lens.tolist(), positions_2d[0].tolist(),
++                    draft_input.bonus_tokens.reshape(-1).tolist()[:4],
++                    draft_tokens[0].tolist(),
++                )
++        else:
++            draft_tokens = pp_proxy_tensors["spec_draft_token"].view(bs, block_size)
++            if _PP_DEBUG_CHECK:
++                self._pp_debug_check_alignment(
++                    batch, pp_proxy_tensors, prefix_lens, verify_out_cache_loc_2d
++                )
++
++        verify_input = DFlashVerifyInput(
++            draft_token=draft_tokens.reshape(-1),
++            positions=positions,
++            draft_token_num=block_size,
++            custom_mask=None,
++            capture_hidden_mode=CaptureHiddenMode.FULL,
++        )
++        batch.out_cache_loc = verify_out_cache_loc
++        sampling_info = batch.sampling_info
++
++        seq_lens_pre_verify = (
++            batch.seq_lens.clone() if self._need_mamba_verify_commit else None
++        )
++        seq_lens_cpu_backup = batch.seq_lens_cpu
++        seq_lens_sum_backup = batch.seq_lens_sum
++        if seq_lens_cpu_backup is not None:
++            verify_host_seq_lens = seq_lens_cpu_backup + block_size
++            batch.seq_lens_cpu = verify_host_seq_lens
++            batch.seq_lens_sum = int(verify_host_seq_lens.sum())
++        elif draft_input.reserved_seq_lens_cpu is not None:
++            batch.seq_lens_cpu = draft_input.reserved_seq_lens_cpu
++            batch.seq_lens_sum = draft_input.reserved_seq_lens_sum
++        verify_forward_batch, _ = verify_input.prepare_for_verify(
++            batch, self.target_worker
++        )
++        batch.seq_lens_cpu = seq_lens_cpu_backup
++        batch.seq_lens_sum = seq_lens_sum_backup
++
++        target_out = self.target_worker.forward_batch_generation(
++            batch=None,
++            forward_batch=verify_forward_batch,
++            is_verify=True,
++            pp_proxy_tensors=pp_proxy_tensors,
++            # r44: no skip_attn_backend_init here. The verify batch is NOT
++            # pre-planned (nothing runs the backend plan for it), but the
++            # marker makes DecodeCudaGraphRunner.load_batch take the
++            # pre-planned early return: static req_pool_indices/seq_lens/
++            # out_cache_loc stay capture-dummy and init_forward_metadata_
++            # out_graph never runs (KDA replay metadata + r43's
++            # pp_verify_intermediate_list refresh unreachable -> snap_norm=0,
++            # verify#1 conditioned on stale capture-dummy state). Unmarked,
++            # the graph replay stages + plans the live batch; eager already
++            # re-plans target verify unconditionally (EagerRunner).
++        )
++
++        # Post-verify work that needs the accept result: only the last rank has
++        # it, so every rank finishes the step later, when the output message
++        # comes around. Clone anything living in a shared scratch buffer.
++        batch.pp_spec_ctx_cache_loc = verify_out_cache_loc.clone()
++        batch.pp_spec_ctx_cache_loc_2d = verify_out_cache_loc_2d.clone()
++        batch.pp_spec_ctx_positions = positions.clone()
++        batch.pp_spec_seq_lens_pre_verify = seq_lens_pre_verify
++        batch.pp_spec_mamba_state_indices = self._pp_snapshot_mamba_state_indices(bs)
++        batch.pp_spec_req_pool_indices = batch.req_pool_indices.clone()
++        batch.pp_spec_mamba_track_indices = (
++            None
++            if batch.mamba_track_indices is None
++            else batch.mamba_track_indices.clone()
++        )
++
++        if not self._pp_is_last:
++            proxy = target_out.pp_hidden_states_proxy_tensors
++            if self._pp_is_first:
++                proxy.tensors["spec_draft_token"] = draft_tokens.clone()
++                if _PP_DEBUG_CHECK:
++                    proxy.tensors["spec_dbg_req_pool_indices"] = (
++                        batch.req_pool_indices.clone()
++                    )
++                    proxy.tensors["spec_dbg_seq_lens"] = prefix_lens.clone()
++                    proxy.tensors["spec_dbg_verify_cache_loc"] = (
++                        batch.pp_spec_ctx_cache_loc_2d
++                    )
++            else:
++                self._pp_relay_proxy_spec_keys(target_out, pp_proxy_tensors)
++            return target_out
++
++        return self._pp_verify_accept(
++            batch=batch,
++            target_out=target_out,
++            draft_tokens=draft_tokens,
++            draft_input=draft_input,
++            sampling_info=sampling_info,
++            prefix_lens=prefix_lens,
++            bs=bs,
++            on_publish=on_publish,
++        )
++
++    def _commit_accept_eager(self, candidates, accept_len, bonus, bs):
++        """Eager accept -> (commit_lens, out_tokens); fresh tensors, no scratch.
++
++        The triton fast path writes into a rotating scratch buffer; under PP
++        those tensors have to outlive the step, so stay on the allocating path.
++        """
++        commit_lens = accept_len.to(torch.int32) + 1  # [bs]
++        out_tokens = torch.empty(
++            (bs, int(self.block_size)), dtype=torch.int64, device=self.device
++        )
++        if int(self.block_size) > 1:
++            out_tokens[:, : int(self.block_size) - 1].copy_(candidates[:, 1:])
++        out_tokens[:, int(self.block_size) - 1].fill_(0)
++        out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus[:, None])
++        return commit_lens, out_tokens
++
++    def _pp_verify_accept(
++        self,
++        *,
++        batch: ScheduleBatch,
++        target_out: GenerationBatchResult,
++        draft_tokens: torch.Tensor,
++        draft_input,
++        sampling_info,
++        prefix_lens: torch.Tensor,
++        bs: int,
++        on_publish,
++    ) -> GenerationBatchResult:
++        """Last-rank tail of a PP verify step: accept, then publish the result.
++
++        The mamba commit and the draft-KV write are deliberately *not* done here.
++        They are deferred to the point where the accept result has reached the
++        rank that owns the state -- which for the last rank is the same round
++        trip every other rank waits for, so all ranks run one code path.
++        """
++        block_size = int(self.block_size)
++        logits_output = target_out.logits_output
++        candidates = draft_tokens
++
++        # The verify logits land in the process-shared logits buffer via the
++        # graph replay + TP vocab gather. The accept's argmax must not read that
++        # buffer before every contributing write has landed: the SGLANG_DFLASH_PROBE
++        # probe caught the accept's argmax reading a stale leading row (the
++        # prefill's leftover logits) while a later read of the same tensor saw
++        # the fresh row -- a cross-stream write-completion race. Drain the device
++        # so the buffer is complete before any consumer touches it.
++        torch.cuda.synchronize()
++
++        # r49 buftrace phase=accept_pre: buffer fingerprint immediately before
++        # the accept consumes it. See module-level r49 block for the reading.
++        if _DFLASH_PROBE:
++            _r49_buftrace("accept_pre", logits_output.next_token_logits)
++
++        if sampling_info is not None:
++            apply_dflash_verify_logits_adjustments(
++                next_token_logits=logits_output.next_token_logits,
++                sampling_info=sampling_info,
++                draft_token_num=block_size,
++            )
++
++        if (
++            sampling_info is not None
++            and not sampling_info.is_all_greedy
++            and is_dflash_sampling_verify_available()
++        ):
++            accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
++                candidates=candidates,
++                next_token_logits=logits_output.next_token_logits,
++                sampling_info=sampling_info,
++                max_top_k=draft_input.max_top_k,
++                uniform_top_k_value=draft_input.uniform_top_k_value,
++            )
++            commit_lens, out_tokens = self._commit_accept_eager(
++                candidates, accept_len, bonus, bs
++            )
++        else:
++            target_predict = torch.argmax(logits_output.next_token_logits, dim=-1).view(
++                bs, block_size
++            )
++            # r49 buftrace phase=accept_post: buffer state after the argmax
++            # read, plus the argmax fingerprint itself (the paired rows).
++            if _DFLASH_PROBE:
++                try:
++                    _r49_buftrace("accept_post", logits_output.next_token_logits)
++                    logger.info(
++                        "[DFLASH_PROBE] buftrace phase=accept_post tp_head="
++                        + str(target_predict.flatten()[:10].tolist())
++                    )
++                except Exception as exc:
++                    logger.info(
++                        "[DFLASH_PROBE] buftrace accept_post err=" + repr(exc)
++                    )
++            # r35 accept-alignment: the backported verify forward emits one
++            # logits row per block position -- row i predicts pos(prefix+i)
++            # given [prefix, candidates[0..i-1]], i.e. target_predict[i] is the
++            # target's verdict on candidates[i] itself. The upstream (PR
++            # #36261) accept kernel assumes row i predicts pos(prefix+i+1)
++            # given [prefix, candidates[0..i]] (candidates[:,1:] vs
++            # target_predict[:,:-1]); used as-is it compared mismatched
++            # positions, so accept stayed 0 and every step committed the stale
++            # tpred[0] (garbled "I I ..." output). Shift the predictor rows by
++            # one so the kernel's shifted comparison lands on our same-index
++            # semantics: lane j compares candidates[j+1] with
++            # target_predict[j+1], and the returned bonus is
++            # target_predict[k+1] for an accept length of k. The trailing pad
++            # is read only when every lane matched (k == block_size-1), where
++            # the only in-range bonus is target_predict[-1] == candidates[-1];
++            # accept_len is clamped to block_size-2 so the commit (first
++            # accept_len+1 rows) and the next step's bonus token stay
++            # consistent with this row semantics. KV writes, out_cache_loc,
++            # commit_lens semantics ("first commit_lens rows are live") and
++            # prefix advancement are unchanged. The shared kernel is left
++            # untouched because DSPark paths still use the upstream alignment.
++            # r42: upstream alignment restored. Row i of target_predict is
++            # computed at position prefix+i and predicts prefix+i+1, i.e. the
++            # verdict for candidates[i+1]; the shared kernel's shifted
++            # comparison (candidates[1:] == target_predict[:-1]) is exactly
++            # that. The r35 right-shift misread this row semantics and forced
++            # accept to 0 (probe evidence: PP2 verify#1 2026-12-03).
++            accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
++                candidates=candidates,
++                target_predict=target_predict,
++            )
++            commit_lens, out_tokens = self._commit_accept_eager(
++                candidates, accept_len, bonus, bs
++            )
++
++        if _dflash_probe_active():
++            _dflash_probe_log(
++                "verify", 8,
++                "bs=%d prefix=%s pos=%s cand0=%s tpred0=%s row0_top5=%s accept=%s bonus=%s out0=%s graph=%s",
++                bs, prefix_lens.tolist(),
++                (batch.pp_spec_ctx_positions[:8].tolist()
++                 if getattr(batch, "pp_spec_ctx_positions", None) is not None else None),
++                candidates[0].tolist(),
++                torch.argmax(logits_output.next_token_logits, dim=-1)[:block_size].tolist(),
++                torch.topk(logits_output.next_token_logits[0], k=5).indices.tolist(),
++                accept_len.tolist(), bonus.tolist(), out_tokens[0, :6].tolist(),
++                getattr(target_out, "can_run_cuda_graph", None),
++            )
++        if _dflash_probe_active() and _DFLASH_PROBE_N["ctxcheck"] == 0:
++            # inv39/inv40: same-context cross-check. Verify row0 and the
++            # prefill's last row condition on the identical token prefix; their
++            # top-k must agree. Divergence = verify-forward context corruption.
++            _dflash_probe_log(
++                "ctxcheck", 4,
++                "row0_top10=%s row1_top10=%s tpred_all=%s "
++                "(compare row0_top10 with the prefill probe's lastrow_top5: "
++                "same context, must match)",
++                torch.topk(logits_output.next_token_logits[0], k=10).indices.tolist(),
++                torch.topk(logits_output.next_token_logits[1], k=10).indices.tolist(),
++                torch.argmax(logits_output.next_token_logits, dim=-1)[:block_size].tolist(),
++            )
++        if _dflash_probe_active() and _DFLASH_PROBE_N["vlogits"] < 8:
++            # r47b: lm_head INPUT (hidden) rows vs OUTPUT logits rows.
++            # hs_eq[i]=True means hidden row i == row i+1 -> row-content
++            # duplication upstream of lm_head (fix graph input row mapping).
++            # Distinct hidden + paired nl_argmax -> duplication inside the
++            # captured lm_head / TP-vocab-gather / shared-buffer write (fix
++            # buffer cursor). nl_eq distinguishes byte-identical rows from
++            # near-duplicate rows (same argmax, different tails).
++            _nl = logits_output.next_token_logits
++            _hs = logits_output.hidden_states
++            _k = min(6, int(_nl.shape[0]))
++            _dflash_probe_log(
++                "vlogits", 8,
++                "rows=%d nl_shape=%s hs_shape=%s nl_ptr=%s hs_ptr=%s "
++                "nl_eq=%s nl_argmax=%s hs_eq=%s hs_sum=%s",
++                int(_nl.shape[0]), tuple(_nl.shape),
++                None if _hs is None else tuple(_hs.shape),
++                _nl.data_ptr(),
++                None if _hs is None else _hs.data_ptr(),
++                (_nl[:_k - 1].float() == _nl[1:_k].float()).all(-1).tolist(),
++                _nl[:_k].argmax(-1).tolist(),
++                None if _hs is None
++                else (_hs[:_k - 1].float() == _hs[1:_k].float()).all(-1).tolist(),
++                None if _hs is None else _hs[:_k].float().sum(-1).tolist(),
++            )
++        if batch.return_logprob:
++            compute_spec_logprobs(
++                batch,
++                logits_output,
++                out_tokens.reshape(-1),
++                chain_stride=block_size,
++            )
++
++        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
++        if on_publish is not None:
++            on_publish(new_seq_lens)
++        hidden = logits_output.hidden_states
++        if hidden is None:
++            raise RuntimeError(
++                "DFLASH verify requires target hidden states, but got None."
++            )
++        # Project here rather than on the consuming rank: `fc` narrows the packed
++        # multi-layer capture down to one hidden_size, which is what keeps the
++        # extra last->0 message the same order as the proxy edge itself.
++        with torch.inference_mode():
++            ctx_hidden = self.draft_model.project_target_hidden(
++                hidden.view(-1, hidden.shape[-1])
++            )
++        logits_output.hidden_states = None
++
++        commit_lens = commit_lens.clone()
++        out_tokens = out_tokens.reshape(-1).clone()
++        bonus = bonus.clone()
++        new_seq_lens = new_seq_lens.clone()
++
++        target_out.next_token_ids = out_tokens
++        target_out.accept_lens = commit_lens
++        target_out.new_seq_lens = new_seq_lens
++        target_out.speculative_num_draft_tokens = block_size
++        target_out.next_draft_input = self._make_next_draft_input_decode(
++            bonus_tokens=bonus,
++            new_seq_lens=new_seq_lens,
++        )
++        target_out.pp_spec_tensors = {
++            "spec_commit_lens": commit_lens,
++            "spec_new_seq_lens": new_seq_lens,
++            "spec_bonus_tokens": bonus,
++            "spec_ctx_hidden": ctx_hidden,
++        }
++        if _PP_DEBUG_CHECK:
++            # Which microbatch this accept result describes. The ring pairs the
++            # output message with a batch by position, so a desync silently
++            # applies one microbatch's accept result to another's requests.
++            target_out.pp_spec_tensors["spec_dbg_out_req_pool_indices"] = (
++                batch.req_pool_indices.clone()
++            )
++        return target_out
++
++    def pp_commit_mamba_after_verify(
++        self, batch: ScheduleBatch, commit_lens: torch.Tensor
++    ) -> None:
++        """Commit this microbatch's mamba/KDA verify states on the local rank.
++
++        Must run after `batch.seq_lens` has been advanced to the post-accept
++        lengths: the tracking window is derived from them.
++        """
++        if not self._need_mamba_verify_commit:
++            return
++        state_indices = getattr(batch, "pp_spec_mamba_state_indices", None)
++        seq_lens_pre_verify = getattr(batch, "pp_spec_seq_lens_pre_verify", None)
++        if state_indices is None or seq_lens_pre_verify is None:
++            return
++
++        last_correct_step_indices = commit_lens.to(torch.int64) - 1
++        # No interval-track scatter here, matching the non-PP call site: it
++        # reaches the commit with `batch.seq_lens` still at the pre-verify prefix,
++        # so its `to_track_mask` compares a length against itself and every row
++        # comes out masked.
++        mamba_track_indices = None
++        mamba_steps_to_track = None
++
++        model_runner = self.target_worker.model_runner
++        if _dflash_probe_active():
++            # inv40: mamba commit reconciliation. Static analysis (upstream main
++            # _prepare_dflash_mamba_commit stores commit - 1; PR #36261 diff line
++            # "last_correct_step_indices = commit_lens.to(torch.int64) - 1")
++            # confirms the live formula is canonical, so this probe only records
++            # the commit indices and dumps the snapshot row vs the persistent row.
++            _post_lens = batch.seq_lens
++            _last_steps = commit_lens.to(torch.int64) - 1
++            _dflash_probe_log(
++                "mambachk", 8,
++                "state_idx=%s pre_verify=%s post_seq=%s commit=%s last_step=%s",
++                state_indices.tolist(),
++                seq_lens_pre_verify.tolist(),
++                _post_lens.tolist(),
++                commit_lens.tolist(),
++                _last_steps.tolist(),
++            )
++            if _DFLASH_PROBE_N["mambachk"] == 1:
++                try:
++                    _caches = model_runner.req_to_token_pool.get_speculative_mamba2_params_all_layers()
++                    _t = _caches.temporal
++                    _t = _t[0] if isinstance(_t, (list, tuple)) else _t
++                    _i = _caches.intermediate_ssm
++                    if _i is None:
++                        _dflash_probe_log(
++                            "mambachk", 8,
++                            "reconcile: intermediate_ssm is None (replayssm owns rollback)",
++                        )
++                    else:
++                        _i = _i[0] if isinstance(_i, (list, tuple)) else _i
++                        _slot = int(state_indices[0].item())
++                        _step = int(_last_steps[0].item())
++                        # r45: the spec-pp scratch is indexed by req_pool_indices
++                        # (same row space as the commit scatter below), NOT by the
++                        # physical mamba slot. Read the row the verify kernel
++                        # actually wrote; keep the slot id logged alongside.
++                        _snap_row = int(
++                            batch.pp_spec_req_pool_indices[0].item()
++                        )
++                        _tnorm = _t[_slot].float().norm().item()
++                        _row = _i[_snap_row, _step] if _i.dim() >= 2 else _i[_snap_row]
++                        _row = _row.float()
++                        _dflash_probe_log(
++                            "mambachk", 8,
++                            "reconcile slot=%d snap_row=%d step=%d temporal_norm=%.6e "
++                            "snap_norm=%.6e temporal_shape=%s snap_shape=%s "
++                            "snap_finite=%s",
++                            _slot, _snap_row, _step, _tnorm, _row.norm().item(),
++                            tuple(_t.shape), tuple(_i.shape),
++                            bool(torch.isfinite(_row).all().item()),
++                        )
++                except Exception as _e:
++                    _dflash_probe_log("mambachk", 8, "reconcile failed: %r", _e)
++        # The verify forward keyed its per-step scratch on req_pool_indices (see
++        # the spec-pp branch in the linear-attn backend), so the scatter has to
++        # walk that same row space: row r holds request r's snapshots, and rows
++        # no request in this microbatch owns are masked off with step -1.
++        pool_size = int(model_runner.req_to_token_pool.size) + 1
++        rows = batch.pp_spec_req_pool_indices.to(torch.int64).clamp(
++            min=0, max=pool_size - 1
++        )
++        scatter_state_indices = torch.zeros(
++            pool_size, dtype=state_indices.dtype, device=state_indices.device
++        )
++        scatter_state_indices[rows] = state_indices
++        scatter_steps = torch.full(
++            (pool_size,), -1, dtype=torch.int64, device=state_indices.device
++        )
++        scatter_steps[rows] = last_correct_step_indices
++
++        model_runner.attn_backend.update_mamba_state_after_mtp_verify(
++            last_correct_step_indices=scatter_steps,
++            mamba_track_indices=mamba_track_indices,
++            mamba_steps_to_track=mamba_steps_to_track,
++            model=model_runner.model,
++            state_indices_tensor=scatter_state_indices,
++        )
++        batch.pp_spec_mamba_state_indices = None
++        batch.pp_spec_seq_lens_pre_verify = None
++        batch.pp_spec_mamba_track_indices = None
++        batch.pp_spec_req_pool_indices = None
++
++    def pp_write_draft_kv(
++        self,
++        batch: ScheduleBatch,
++        ctx_hidden: torch.Tensor,
++        commit_lens: Optional[torch.Tensor],
++    ) -> None:
++        """Rank-0-only: land the projected target features in the draft KV cache.
++
++        `commit_lens` is None for prefill (every prompt token is committed) and
++        the per-request accept length for a verify step.
++        """
++        cache_loc = getattr(batch, "pp_spec_ctx_cache_loc", None)
++        positions = getattr(batch, "pp_spec_ctx_positions", None)
++        if cache_loc is None or positions is None:
++            raise RuntimeError(
++                "--enable-spec-pp: PP rank 0 received spec_ctx_hidden without the "
++                "matching draft-KV slot layout."
++            )
++        if _dflash_probe_active():
++            _ch_f = ctx_hidden.float()
++            _dflash_probe_log(
++                "draftaux", 8,
++                "shape=%s absmax=%s mean=%s nonzero=%s allzero=%s commit_lens=%s",
++                tuple(ctx_hidden.shape), _ch_f.abs().max().item(),
++                _ch_f.mean().item(), int((_ch_f != 0).sum().item()),
++                bool((_ch_f == 0).all().item()),
++                (commit_lens.tolist() if commit_lens is not None else None),
++            )
++        self._append_target_hidden_to_draft_kv_by_loc(
++            target_hidden=ctx_hidden,
++            cache_loc=cache_loc,
++            cache_loc_2d=getattr(batch, "pp_spec_ctx_cache_loc_2d", None),
++            positions=positions,
++            commit_lens=commit_lens,
++            pre_projected=True,
++        )
++        batch.pp_spec_ctx_cache_loc = None
++        batch.pp_spec_ctx_cache_loc_2d = None
++        batch.pp_spec_ctx_positions = None

@@ -1,0 +1,2 @@
+"""DFLASH PP aux-hidden-state piggy-back key prefix."""
+_DFLASH_AUX_PREFIX = "dflash_aux_"

@@ -1,0 +1,13 @@
+--- a/sglang/kernels/ops/attention/kda_fused_decode.py
++++ b/sglang/kernels/ops/attention/kda_fused_decode.py
+@@ -66,6 +66,10 @@
+     kernel reads the real slot stride), one token per request."""
+     if ssm_states.ndim < 4:
+         return False
++    # mbarrier.try_wait in the CUDA source requires sm_90+; on SM80 the JIT
++    # build would fail in ptxas. Fall back to the non-fused decode path.
++    if torch.cuda.get_device_capability()[0] < 9:
++        return False
+     H, V, K = ssm_states.shape[-3:]
+     if H not in _SUPPORTED_HEADS:
+         return False

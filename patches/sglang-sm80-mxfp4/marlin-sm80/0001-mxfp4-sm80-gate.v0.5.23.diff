@@ -1,0 +1,20 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/layers/quantization/mxfp4.py.orig-k3p023	2026-12-02 21:50:16.627052641 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/layers/quantization/mxfp4.py	2026-12-02 21:50:16.631052659 +0800
+@@ -55,6 +55,7 @@
+     is_flashinfer_available,
+     is_gfx95_supported,
+     is_hip,
++    is_sm80_supported,
+     is_sm90_supported,
+     is_sm100_supported,
+     is_sm120_supported,
+@@ -558,7 +559,8 @@
+             )
+ 
+             if (
+-                not is_sm90_supported()
++                not is_sm80_supported()
++                and not is_sm90_supported()
+                 and not is_sm100_supported()
+                 and not is_sm120_supported()
+             ):

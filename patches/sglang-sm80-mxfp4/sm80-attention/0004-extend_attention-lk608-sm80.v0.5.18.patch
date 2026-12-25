@@ -1,0 +1,28 @@
+--- a/python/sglang/kernels/ops/attention/extend_attention.py
++++ b/python/sglang/kernels/ops/attention/extend_attention.py
+@@ -65,6 +65,11 @@
+     elif Lq == 192:
+         BLOCK_DMODEL = 128
+         BLOCK_DPE = 64
++    elif Lq == 608:
++        # Kimi K3.1 Gated MLA: 576 latent + 32 rope. 608 cannot be split into
++        # pow2 + pow2, so the model block must be the full 1024.
++        BLOCK_DMODEL = 1024
++        BLOCK_DPE = 0
+     else:
+         BLOCK_DMODEL = triton.next_power_of_2(Lq)
+         BLOCK_DPE = 0
+@@ -119,7 +124,12 @@
+         elif _is_cuda and CUDA_CAPABILITY[0] >= 8:
+             # Ampere architecture (A100, etc.)
+             # sm86/sm89 has a much smaller shared memory size (100K) than sm80 (160K)
+-            if CUDA_CAPABILITY[1] == 9 or CUDA_CAPABILITY[1] == 6:
++            if Lq == 608:
++                # Kimi K3.1 Gated MLA: k/v tiles at the default BLOCK_N=64
++                # need ~192KB shared memory with a 1024-wide model block;
++                # BLOCK_N=16 keeps the staged tiles under the SM80 limit.
++                BLOCK_M, BLOCK_N = (32, 16)
++            elif CUDA_CAPABILITY[1] == 9 or CUDA_CAPABILITY[1] == 6:
+                 if Lq <= 128:
+                     BLOCK_M, BLOCK_N = (64, 128)
+                 elif Lq <= 256:

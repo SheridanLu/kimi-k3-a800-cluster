@@ -1,0 +1,153 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/arg_groups/overrides.py.orig-k31	2026-12-02 22:37:22.366149858 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/arg_groups/overrides.py	2026-12-02 22:38:18.514451449 +0800
+@@ -429,6 +429,17 @@
+         )
+ 
+ 
++@_register_for("KimiK31ForConditionalGeneration")
++def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
++    if server_args.dcp_size > 1:
++        raise ValueError(
++            f"Kimi-K3.1 does not support --dcp-size > 1 yet (got {server_args.dcp_size})."
++        )
++    if server_args.enable_unified_memory:
++        raise ValueError("Kimi-K3.1 does not support --enable-unified-memory yet.")
++    return {}
++
++
+ @_register_for("KimiK3ForConditionalGeneration")
+ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
+     if server_args.dcp_size > 1:
+@@ -570,7 +581,7 @@
+     )
+ 
+ 
+-@_register_for("KimiK3ForConditionalGeneration")
++@_register_for("KimiK3ForConditionalGeneration", "KimiK31ForConditionalGeneration")
+ def _kimi_k3_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
+     # MoE runner default, independent of the attention-backend gate above.
+     # trtllm-gen fused MoE (flashinfer_mxfp4) beats marlin on both the decode
+@@ -1496,6 +1507,7 @@
+     {
+         "KimiLinearForCausalLM",
+         "KimiK3ForConditionalGeneration",
++        "KimiK31ForConditionalGeneration",
+         "BailingMoeV2_5ForCausalLM",
+         "Qwen3NextForCausalLM",
+         "Qwen3_5MoeForConditionalGeneration",
+@@ -1534,6 +1546,7 @@
+         # KDA backend's track-snapshot writes (decode + extend) so donated
+         # slots hold real states for prefix-cache restores.
+         "KimiK3ForConditionalGeneration",
++        "KimiK31ForConditionalGeneration",
+     }
+ )
+ 
+@@ -1597,16 +1610,20 @@
+     resolution: default the kv-cache dtype from the device capability
+     (Blackwell FP8, Hopper bf16) and normalize the bf16 alias. Reads the
+     PRISTINE dsa split backends (their resolution runs after this pass)."""
+-    from sglang.srt.configs.model_config import is_deepseek_dsa
++    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+ 
+     hf_config = view.get_model_config().hf_config
+-    if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS:
++    kimi_k31 = is_kimi_k31(hf_config)
++    if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
+         return {}
+     if not is_deepseek_dsa(hf_config):
+         return {}
+     if is_npu() or is_xpu():
+         return {}
+ 
++    if kimi_k31:
++        return _kimi_k31_kv_cache_dtype(view)
++
+     import torch
+ 
+     major, _ = torch.cuda.get_device_capability()
+@@ -1667,10 +1684,11 @@
+     """Slot pass in the DSA arm: default the DSA prefill/decode split
+     backends from the mid-resolution kv-cache dtype and the device
+     capability. The hisparse arm takes precedence under --enable-hisparse."""
+-    from sglang.srt.configs.model_config import is_deepseek_dsa
++    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k31
+ 
+     hf_config = view.get_model_config().hf_config
+-    if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS:
++    kimi_k31 = is_kimi_k31(hf_config)
++    if hf_config.architectures[0] not in _DEEPSEEK_FAMILY_ARCHS and not kimi_k31:
+         return {}
+     if not is_deepseek_dsa(hf_config):
+         return {}
+@@ -1680,6 +1698,8 @@
+     import torch
+ 
+     major, _ = torch.cuda.get_device_capability()
++    if kimi_k31:
++        return _kimi_k31_dsa_backends(view, major)
+     kv_cache_dtype = view.kv_cache_dtype
+     user_set_prefill = view.dsa_prefill_backend is not None
+     user_set_decode = view.dsa_decode_backend is not None
+@@ -1747,6 +1767,53 @@
+     return declared
+ 
+ 
++# Matches the reference fp8_ds_mla cache; trtllm's 576 B layout does not.
++_KIMI_K31_DSA_BACKEND = "flashmla_kv"
++# ROCm / SM80 (Ampere): the Triton kernels dequantize the same fp8_ds_mla
++# rows and run BF16 dots -- no SM90+ FlashMLA AOT kernels required.
++_KIMI_K31_DSA_BACKEND_SM90 = "flashmla_kv"
++_KIMI_K31_DSA_BACKEND_TRITON = "triton"
++
++
++def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
++    if view.kv_cache_dtype not in ("auto", "fp8_e4m3"):
++        raise ValueError(
++            "Kimi-K3.1 requires --kv-cache-dtype fp8_e4m3 (the reference "
++            f"fp8_ds_mla format); got {view.kv_cache_dtype!r}."
++        )
++    if view.kv_cache_dtype != "fp8_e4m3":
++        logger.warning("Setting KV cache dtype to fp8_e4m3 for Kimi-K3.1.")
++        return {"kv_cache_dtype": "fp8_e4m3"}
++    return {}
++
++
++def _kimi_k31_dsa_backends(view: Any, major: int) -> dict:
++    if view.enable_hisparse:
++        raise ValueError("Kimi-K3.1 does not support --enable-hisparse yet.")
++    if is_hip():
++        backend = _KIMI_K31_DSA_BACKEND_TRITON
++    elif major >= 9:
++        backend = _KIMI_K31_DSA_BACKEND_SM90
++    else:
++        # SM80 (A800/A100): flashmla_kv AOT kernels are sm_90a/sm_100f only.
++        backend = _KIMI_K31_DSA_BACKEND_TRITON
++    declared: Dict[str, Any] = {}
++    for field in ("dsa_prefill_backend", "dsa_decode_backend"):
++        value = getattr(view, field)
++        if value is None:
++            declared[field] = backend
++        elif value != backend:
++            raise ValueError(
++                f"Kimi-K3.1 requires --{field.replace('_', '-')} {backend!r} "
++                f"to match the reference fp8_ds_mla numerics; got {value!r}."
++            )
++    logger.warning(
++        "Set DSA backends for Kimi-K3.1 (sm%d): prefill=%s, decode=%s.",
++        major, backend, backend,
++    )
++    return declared
++
++
+ # Keep in sync with the DeepSeek family list on _deepseek_family_overrides.
+ _DEEPSEEK_FAMILY_ARCHS = frozenset(
+     {
+@@ -1758,6 +1825,7 @@
+         "GlmMoeDsaForCausalLM",
+         "LongcatFlashForCausalLM",
+         "LongcatFlashForCausalLMNextN",
++        "KimiK31ForConditionalGeneration",
+     }
+ )
+ 

@@ -1,0 +1,44 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/model_executor/runner_utils/buffers.py.orig-dflash2	2026-12-03 03:56:09.493558094 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/model_executor/runner_utils/buffers.py	2026-12-03 04:13:11.594512179 +0800
+@@ -106,6 +106,7 @@
+         hc_hidden_size: Optional[int] = None,
+         pp_proxy_topk_size: Optional[int] = None,
+         pp_proxy_residual_num_blocks: Optional[int] = None,
++        pp_proxy_aux_keys: Optional[list[str]] = None,
+     ) -> DecodeInputBuffers:
+         with torch.device(device):
+             input_ids = torch.zeros((max_num_token,), dtype=torch.int64)
+@@ -132,8 +133,16 @@
+             if pp_size > 1:
+                 is_mhc = hc_hidden_size is not None
+                 hs = hc_hidden_size if is_mhc else hidden_size
++                # Token-width bank: on PP>0 ranks the verify-capture forward
++                # consumes this bank as hidden_states while out_cache_loc /
++                # positions are sliced to num_tokens (= bs * draft width). A
++                # bs-row bank silently shrinks hidden to bs rows and the KV
++                # write then sees [bs,1,576] k vs [bs*draft,1,576] loc.
++                # Replay copies slice dst=bank[:src.shape[0]], so the larger
++                # bank stays safe for plain decode replay. Mirrors upstream
++                # main (allocate_pp_proxy_tensors, max_hidden_tokens).
+                 pp_proxy_tensors = {
+-                    "hidden_states": torch.zeros((max_bs, hs), dtype=dtype),
++                    "hidden_states": torch.zeros((max_num_token, hs), dtype=dtype),
+                 }
+                 if not is_mhc:
+                     # Only Kimi K3 supplies num_blocks: its PP bank is token-major
+@@ -150,6 +159,15 @@
+                     pp_proxy_tensors["topk_indices"] = torch.zeros(
+                         (max_num_token, pp_proxy_topk_size), dtype=torch.int32
+                     )
++                # DFlash aux hidden-state slots shipped from upstream PP
++                # stages; decode/verify capture on the last rank reads them
++                # from pp_proxy_tensors, replay copies relay values back in.
++                # Mirrors upstream main (allocate_pp_proxy_tensors,
++                # pp_proxy_dspark_hidden_size).
++                for aux_key in pp_proxy_aux_keys or []:
++                    pp_proxy_tensors[aux_key] = torch.zeros(
++                        (max_num_token, hidden_size), dtype=dtype
++                    )
+             else:
+                 pp_proxy_tensors = None
+ 

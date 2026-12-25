@@ -1,0 +1,129 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/speculative/dflash_utils.py.orig-dflash	2026-12-03 02:28:53.273668584 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/speculative/dflash_utils.py	2026-12-03 16:25:09.832736075 +0800
+@@ -481,6 +481,69 @@
+     return parsed
+ 
+ 
++_DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
++
++# The served MLA layer reinterprets any RoPE scaling as DeepSeek YaRN.
++_DFLASH_MLA_ROPE_TYPES = frozenset({"default", "yarn", "deepseek_yarn"})
++
++
++def _parse_dflash_is_mla(dflash_cfg: dict, num_hidden_layers: Optional[int]) -> bool:
++    """SpecForge exports attention_mode; forks that mix modes list attention_modes."""
++    if "attention_mode" in dflash_cfg and "attention_modes" in dflash_cfg:
++        raise ValueError(
++            "DFLASH dflash_config sets both attention_mode and attention_modes; "
++            "set only one."
++        )
++    raw_modes = dflash_cfg.get("attention_modes")
++    if raw_modes is None:
++        raw_modes = [dflash_cfg.get("attention_mode", "gqa")]
++    elif not isinstance(raw_modes, (list, tuple)) or len(raw_modes) != (
++        num_hidden_layers
++    ):
++        raise ValueError(
++            "DFLASH dflash_config.attention_modes must list one mode per draft "
++            f"layer (num_hidden_layers={num_hidden_layers}), got {raw_modes!r}."
++        )
++
++    modes = {str(mode).lower() for mode in raw_modes}
++    unsupported = modes - _DFLASH_ATTENTION_MODES
++    if unsupported:
++        raise ValueError(
++            f"DFLASH draft attention mode(s) {sorted(unsupported)} are not "
++            f"supported; expected one of {sorted(_DFLASH_ATTENTION_MODES)}."
++        )
++    if "mla" not in modes:
++        return False
++    # The draft KV pool has a single per-layer row layout.
++    if modes != {"mla"}:
++        raise ValueError(
++            "DFLASH drafts that mix mla with gqa/mha layers are not supported, "
++            f"got attention modes {list(raw_modes)}."
++        )
++    return True
++
++
++def validate_dflash_mla_draft_config(draft_hf_config: Any) -> None:
++    text_config = _get_text_config(draft_hf_config)
++    required = ("kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
++    missing = [name for name in required if _cfg_get(text_config, name) is None]
++    if missing:
++        raise ValueError(f"DFLASH mla draft config is missing {missing}.")
++    if _cfg_get(text_config, "attention_bias", False):
++        raise ValueError("DFLASH mla drafts do not support attention_bias.")
++    rope = (
++        _cfg_get(text_config, "rope_parameters")
++        or _cfg_get(text_config, "rope_scaling")
++        or {}
++    )
++    rope_type = rope.get("rope_type", rope.get("type", "default"))
++    if rope_type not in _DFLASH_MLA_ROPE_TYPES:
++        raise ValueError(
++            f"DFLASH mla drafts support rope_type in {sorted(_DFLASH_MLA_ROPE_TYPES)}, "
++            f"got {rope_type!r}."
++        )
++
++
+ @dataclass(frozen=True)
+ class DFlashDraftConfig:
+     num_hidden_layers: Optional[int]
+@@ -489,6 +552,13 @@
+     target_layer_ids: Optional[List[int]]
+     mask_token: str
+     mask_token_id: Optional[int]
++    is_mla: bool = False
++    selector_rank: Optional[int] = None
++    selector_top_k: Optional[int] = None
++    output_multiplier: float = 1.0
++    final_logit_softcapping: Optional[float] = None
++    conv_kernel_size: int = 0
++    conv_group_size: int = 0
+ 
+     def require_num_layers(self) -> int:
+         if self.num_hidden_layers is None:
+@@ -611,6 +681,28 @@
+                 f"got {mask_token_id}."
+             )
+ 
++    is_mla = _parse_dflash_is_mla(dflash_cfg, num_hidden_layers)
++
++    selector_rank = dflash_cfg.get("selector_rank", None)
++    selector_top_k = dflash_cfg.get("selector_top_k", None)
++    output_multiplier = dflash_cfg.get("output_multiplier", 1.0)
++    final_logit_softcapping = dflash_cfg.get("final_logit_softcapping", None)
++
++    conv_kernel_size = _parse_optional_int(
++        dflash_cfg.get("conv_kernel_size", 0),
++        field_name="DFLASH conv_kernel_size",
++    )
++    conv_group_size = _parse_optional_int(
++        dflash_cfg.get("conv_group_size", 0),
++        field_name="DFLASH conv_group_size",
++    )
++    if bool(conv_kernel_size) != bool(conv_group_size):
++        raise ValueError(
++            "DFLASH grouped convolution needs conv_kernel_size and conv_group_size "
++            f"together. Got conv_kernel_size={conv_kernel_size}, "
++            f"conv_group_size={conv_group_size}."
++        )
++
+     return DFlashDraftConfig(
+         num_hidden_layers=num_hidden_layers,
+         num_target_layers=num_target_layers,
+@@ -618,6 +710,13 @@
+         target_layer_ids=parsed_target_layer_ids,
+         mask_token=mask_token,
+         mask_token_id=mask_token_id,
++        is_mla=is_mla,
++        selector_rank=selector_rank,
++        selector_top_k=selector_top_k,
++        output_multiplier=output_multiplier,
++        final_logit_softcapping=final_logit_softcapping,
++        conv_kernel_size=conv_kernel_size,
++        conv_group_size=conv_group_size,
+     )
+ 
+ 

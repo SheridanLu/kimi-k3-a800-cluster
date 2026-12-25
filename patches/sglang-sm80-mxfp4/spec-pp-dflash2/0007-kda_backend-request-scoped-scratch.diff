@@ -1,0 +1,54 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/layers/attention/linear/kda_backend.py.orig-dflash2	2026-12-01 19:57:58.492205200 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/layers/attention/linear/kda_backend.py	2026-12-04 00:07:46.793250828 +0800
+@@ -409,6 +409,17 @@
+                 model_runner.device,
+             )
+         )
++        # --enable-spec-pp defers the recurrent-state commit several PP
++        # iterations (the accept result travels the output edge); other
++        # microbatches verify in between, so a scratch row indexed by this
++        # batch's position would be overwritten before the deferred commit
++        # reads it. Key the scratch on the request instead (upstream PR
++        # #40001 / PR #36261): req_pool_indices are unique across live
++        # requests and the scratch is sized by req_to_token_pool.size (+1
++        # discard row), so the rows never collide.
++        self.spec_pp_request_scoped_intermediate = bool(
++            getattr(model_runner.server_args, "enable_spec_pp", False)
++        ) and int(getattr(model_runner.server_args, "pp_size", 1)) > 1
+ 
+     def init_forward_metadata(self, forward_batch: ForwardBatch):
+         super().init_forward_metadata(forward_batch)
+@@ -747,6 +758,33 @@
+             )
+         intermediate_conv_window_cache = mamba_cache_params.intermediate_conv_window[0]
+         intermediate_state_indices = self.verify_intermediate_state_indices
++        if self.spec_pp_request_scoped_intermediate:
++            # The deferred commit reads this scratch by req_pool_indices (see
++            # pp_commit_mamba_after_verify), so write the snapshots in that
++            # same row space; padded/invalid rows go to the discard row
++            # (scratch has pool_size + 1 rows). Upstream: PR #40001.
++            _capture_buf = (
++                self.pp_verify_intermediate_list[forward_batch.batch_size - 1]
++                if getattr(self, "pp_verify_intermediate_list", None) is not None
++                else None
++            )
++            if _capture_buf is not None and torch.cuda.is_current_stream_capturing():
++                # CUDA-graph capture: bake the per-bs static buffer. The replay
++                # prep (_replay_metadata) refreshes it in-place from the live
++                # req_pool_indices before every replay. A fresh tensor here is
++                # baked with capture-dummy rows, so every replay would snapshot
++                # into the same dummy rows and the deferred commit would read
++                # never-written (zero) scratch -> poisoned recurrent state.
++                intermediate_state_indices = _capture_buf
++            else:
++                # Eager path: rebuild from the live rows each step.
++                _valid_rows = cache_indices[: query_start_loc.shape[0] - 1] >= 0
++                _req_rows = forward_batch.req_pool_indices[: _valid_rows.shape[0]]
++                intermediate_state_indices = torch.where(
++                    _valid_rows,
++                    _req_rows,
++                    torch.full_like(_req_rows, self.req_to_token_pool.size),
++                ).to(torch.int32)
+ 
+         draft_token_num = forward_batch.spec_info.draft_token_num
+         ragged_layout = forward_batch.spec_info.ragged_verify_layout

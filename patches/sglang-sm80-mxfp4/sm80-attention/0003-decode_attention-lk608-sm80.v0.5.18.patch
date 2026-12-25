@@ -1,0 +1,50 @@
+--- a/python/sglang/kernels/ops/attention/decode_attention.py
++++ b/python/sglang/kernels/ops/attention/decode_attention.py
+@@ -23,14 +23,21 @@
+ import logging
+ from typing import NamedTuple, Optional, Tuple
+ 
++import torch
+ import triton
+ import triton.language as tl
+ 
+ from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+ from sglang.srt.environ import envs
+-from sglang.srt.utils import get_device_core_count, is_gfx95_supported, is_hip
++from sglang.srt.utils import (
++    get_device_core_count,
++    is_cuda,
++    is_gfx95_supported,
++    is_hip,
++)
+ 
+ _is_hip = is_hip()
++_is_cuda_sm80 = is_cuda() and torch.cuda.get_device_capability()[0] == 8
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -808,6 +815,11 @@
+     elif Lk == 288:
+         BLOCK_DMODEL = 256
+         BLOCK_DPE = 32
++    elif Lk == 608:
++        # Kimi K3.1 Gated MLA: 576 latent + 32 rope. 608 cannot be split into
++        # pow2 + pow2, so the model block must be the full 1024.
++        BLOCK_DMODEL = 1024
++        BLOCK_DPE = 0
+     else:
+         BLOCK_DMODEL = triton.next_power_of_2(Lk)
+         BLOCK_DPE = 0
+@@ -842,6 +854,12 @@
+             bucket.num_stages,
+         )
+ 
++    if Lk == 608 and _is_cuda_sm80:
++        # SM80 (A100/A800) has 160KB shared memory; a 1024-wide model block
++        # with BLOCK_N=32 and num_stages=2 needs ~192KB. BLOCK_N=16 brings the
++        # staged k/v tiles to ~96KB.
++        BLOCK = min(BLOCK, 16)
++
+     # Blocks at or above the split count return immediately, so the grid shrinks too.
+     grid = (batch, head_tiles, forced_kv_splits or MAX_KV_SPLITS)
+ 

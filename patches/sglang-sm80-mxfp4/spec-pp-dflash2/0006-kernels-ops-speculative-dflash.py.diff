@@ -1,0 +1,30 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/kernels/ops/speculative/dflash.py.orig-fix41	2026-12-03 16:25:09.824736033 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/kernels/ops/speculative/dflash.py	2026-12-03 23:21:42.410244918 +0800
+@@ -352,6 +352,27 @@
+     if num_tokens == 0:
+         return out
+ 
++    BLOCK = 1024
++    grid = (num_tokens, triton.cdiv(hidden_size, BLOCK))
++    _dflash_grouped_conv_kernel[grid](
++        hidden_states,
++        delta,
++        base,
++        out,
++        hidden_size,
++        hidden_states.stride(0),
++        delta.stride(0),
++        delta.stride(1),
++        base.stride(0),
++        out.stride(0),
++        block_size,
++        TAPS=taps,
++        GROUP_SIZE=group_size,
++        BLOCK=BLOCK,
++        num_warps=4,
++    )
++    return out
++
+ 
+ def selector_walk_triton(
+     *,

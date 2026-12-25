@@ -1,0 +1,216 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/configs/model_config.py.orig-k31	2026-12-02 22:37:22.366149858 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/configs/model_config.py	2026-12-03 03:30:27.397008015 +0800
+@@ -118,11 +118,65 @@
+             "LongcatFlashForCausalLMNextN",
+         )
+         and _hf_attr(config, "index_topk") is not None
+-    )
++    ) or is_kimi_k31(config)
+ 
+ 
+ def is_kimi_k3(config) -> bool:
+-    return _hf_arch(config) == "KimiK3ForConditionalGeneration"
++    return _hf_arch(config) in (
++        "KimiK3ForConditionalGeneration",
++        "KimiK31ForConditionalGeneration",
++    )
++
++
++_KIMI_K31_ARCHS = (
++    "KimiK31ForConditionalGeneration",
++    "KimiLinearForCausalLM",
++    "KimiK3LinearForCausalLM",
++)
++
++
++_KIMI_K3_DSA_TOP_LEVEL_KEYS = (
++    "index_topk",
++    "index_n_heads",
++    "index_head_dim",
++    "index_topk_freq",
++    "index_skip_topk_offset",
++)
++
++
++def _kimi_k31_dsa_config(config):
++    """Repo-custom Kimi-K3.1 configs nest the DSA fields inside dsa_config
++    (on the config itself and/or its text_config)."""
++    seen = []
++    tc = getattr(config, "get_text_config", None)
++    candidates = [config]
++    if callable(tc):
++        try:
++            candidates.append(tc())
++        except Exception:
++            pass
++    for c in candidates:
++        if c is None:
++            continue
++        seen.append(c)
++        dsa = _hf_attr(c, "dsa_config")
++        if dsa is not None:
++            return dsa
++    return None
++
++
++def is_kimi_k31(config) -> bool:
++    """Kimi-K3.1: the Kimi linear-attention family with DSA layers."""
++    if _hf_arch(config) not in _KIMI_K31_ARCHS:
++        return False
++    if _hf_attr(config, "index_topk") is not None:
++        return True
++    dsa = _kimi_k31_dsa_config(config)
++    if dsa is None:
++        return False
++    if isinstance(dsa, dict):
++        return dsa.get("index_topk") is not None
++    return _hf_attr(dsa, "index_topk") is not None
+ 
+ 
+ def is_qwen3_5(config) -> bool:
+@@ -318,6 +372,69 @@
+             )
+         )
+         self.hf_text_config = get_hf_text_config(self.hf_config)
++        # Kimi-K3.1: repo-custom configs nest the DSA fields inside
++        # dsa_config. Lift them to top level (mirroring sglang's
++        # KimiK31Config) so is_deepseek_dsa(), _derive_model_shapes() and
++        # the DSA backend resolution see index_topk & friends uniformly.
++        if is_kimi_k31(self.hf_config):
++            for c in (self.hf_config, self.hf_text_config):
++                if c is None:
++                    continue
++                dsa = _hf_attr(c, "dsa_config")
++                if dsa is None:
++                    continue
++                for key in _KIMI_K3_DSA_TOP_LEVEL_KEYS:
++                    if _hf_attr(c, key) is not None:
++                        continue
++                    val = dsa.get(key) if isinstance(dsa, dict) else _hf_attr(dsa, key)
++                    if val is not None:
++                        setattr(c, key, val)
++            # Repo field-name aliases: the K3.1 checkpoint text config uses
++            # num_experts / dsa_config.index_num_heads while sglang's MoE gate
++            # and DSA backend read n_routed_experts / index_n_heads.
++            for c in (self.hf_config, self.hf_text_config):
++                if c is None:
++                    continue
++                if _hf_attr(c, "n_routed_experts") is None:
++                    ne = _hf_attr(c, "num_experts")
++                    if ne is not None:
++                        setattr(c, "n_routed_experts", ne)
++                if _hf_attr(c, "index_n_heads") is None:
++                    dsa = _hf_attr(c, "dsa_config")
++                    inh = dsa.get("index_num_heads") if isinstance(dsa, dict) else _hf_attr(dsa, "index_num_heads")
++                    if inh is not None:
++                        setattr(c, "index_n_heads", inh)
++            # Hybrid layer plan: K3.1 full-attention layers are the DSA
++            # layers (1-based dsa_layers in the checkpoint text config).
++            # Expose on the config objects: kimi_k3.post_load_weights reads
++            # config.full_attention_layer_ids.
++            _dsa_cfg = _hf_attr(self.hf_text_config, "dsa_config")
++            _dsa_layers = getattr(self.hf_text_config, "dsa_layers", None)
++            if _dsa_layers is None and _dsa_cfg is not None:
++                _dl = _dsa_cfg.get("dsa_layers") if isinstance(_dsa_cfg, dict) else _hf_attr(_dsa_cfg, "dsa_layers")
++                if _dl is not None:
++                    setattr(self.hf_text_config, "dsa_layers", _dl)
++                    setattr(self.hf_config, "dsa_layers", _dl)
++                _dsa_layers = _dl
++            _full_ids = sorted(int(x) - 1 for x in _dsa_layers) if _dsa_layers else []
++            for c in (self.hf_config, self.hf_text_config):
++                if c is not None:
++                    setattr(c, "full_attention_layer_ids", _full_ids)
++            self.full_attention_layer_ids = _full_ids
++            self.swa_attention_layer_ids = [
++                i
++                for i in range(int(self.hf_text_config.num_hidden_layers))
++                if i not in set(_full_ids)
++            ]
++            # Class swap LAST: the checkpoint's custom-code KimiLinearConfig is
++            # a different class than sglang's builtin one, so isinstance checks
++            # (hybrid_arch.kimi_linear_config) fail and builtin properties
++            # (mamba2_cache_params etc.) are missing. Swapping after all
++            # setattr normalization avoids the builtin's __setattr__ guard.
++            from sglang.srt.configs.kimi_linear import KimiLinearConfig as _BuiltinKLC
++            _tc = getattr(self.hf_config, "text_config", None)
++            if _tc is not None and type(_tc).__name__ == "KimiLinearConfig" and not isinstance(_tc, _BuiltinKLC):
++                _tc.__class__ = _BuiltinKLC
+         self.is_embedding_gemma = is_embedding_gemma(self.hf_text_config)
+         self.embedding_model_spec = resolve_embedding_model_spec(
+             self.hf_config.architectures,
+@@ -874,9 +991,24 @@
+         if self.swa_v_head_dim is None:
+             self.swa_v_head_dim = self.swa_head_dim
+             setattr(self.hf_text_config, "swa_v_head_dim", self.swa_v_head_dim)
++        is_dflash_mla_draft = False
++        if getattr(self.hf_config, "dflash_config", None):
++            from sglang.srt.speculative.dflash_utils import (
++                parse_dflash_draft_config,
++                validate_dflash_mla_draft_config,
++            )
++
++            is_dflash_mla_draft = parse_dflash_draft_config(
++                draft_hf_config=self.hf_config
++            ).is_mla
++            if is_dflash_mla_draft:
++                # Validate before the generic defaults below fill missing fields.
++                validate_dflash_mla_draft_config(self.hf_config)
++
+         # FIXME: temporary special judge for MLA architecture
+         if (
+-            "DeepseekV2ForCausalLM" in self.hf_config.architectures
++            is_dflash_mla_draft
++            or "DeepseekV2ForCausalLM" in self.hf_config.architectures
+             or "DeepseekV32ForCausalLM" in self.hf_config.architectures
+             or "DeepseekV3ForCausalLM" in self.hf_config.architectures
+             or "DeepseekV3ForCausalLMNextN" in self.hf_config.architectures
+@@ -902,6 +1034,11 @@
+             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
+             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim
+             self.v_head_dim = self.hf_text_config.v_head_dim
++            if is_dflash_mla_draft:
++                # Sliding draft layers share the latent rows, not a GQA head_dim.
++                self.swa_kv_lora_rank = self.kv_lora_rank
++                self.swa_qk_rope_head_dim = self.qk_rope_head_dim
++                self.swa_v_head_dim = self.v_head_dim
+             self.index_head_dim = (
+                 get_dsa_index_head_dim(self.hf_text_config)
+                 if is_deepseek_dsa(self.hf_text_config)
+@@ -957,6 +1094,7 @@
+         elif (
+             "KimiLinearForCausalLM" in self.hf_config.architectures
+             or "KimiK3ForConditionalGeneration" in self.hf_config.architectures
++            or "KimiK31ForConditionalGeneration" in self.hf_config.architectures
+         ):
+             tc = self.hf_text_config
+             self.head_dim = 72
+@@ -1924,6 +2062,7 @@
+     "Qwen3_5MoeForConditionalGeneration",
+     "MuseGlimmerForConditionalGeneration",
+     "KimiK3ForConditionalGeneration",
++    "KimiK31ForConditionalGeneration",
+     "KimiK25ForConditionalGeneration",
+ ]
+ 
+@@ -2186,6 +2325,21 @@
+         full_attention_layer_ids = [
+             i for i in range(num_hidden_layers) if i not in local_layer_id_set
+         ]
++    elif any(
++        arch in ("KimiK31ForConditionalGeneration", "KimiK3ForConditionalGeneration")
++        for arch in model_architectures
++    ):
++        # K3/K3.1: full-attention layers = DSA layers (1-based dsa_layers)
++        _dsa = getattr(hf_text_config, "dsa_layers", None)
++        if _dsa is None:
++            _dc = getattr(hf_text_config, "dsa_config", None)
++            if _dc is not None:
++                _dsa = _dc.get("dsa_layers") if isinstance(_dc, dict) else getattr(_dc, "dsa_layers", None)
++        _dsa = _dsa or []
++        full_attention_layer_ids = sorted(int(x) - 1 for x in _dsa)
++        swa_attention_layer_ids = [
++            i for i in range(num_hidden_layers) if i not in set(full_attention_layer_ids)
++        ]
+     elif "UnlimitedOCRForCausalLM" in model_architectures:
+         swa_attention_layer_ids = list(range(num_hidden_layers))
+         full_attention_layer_ids = []

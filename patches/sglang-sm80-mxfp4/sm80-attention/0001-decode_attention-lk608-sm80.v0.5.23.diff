@@ -1,0 +1,52 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/kernels/ops/attention/decode_attention.py.bak-20261201	2026-12-01 20:48:21.259299718 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/kernels/ops/attention/decode_attention.py	2026-12-02 21:50:16.635052678 +0800
+@@ -21,6 +21,7 @@
+ # https://github.com/ModelTC/lightllm/blob/96353e868a840db4d103138caf15ed9dbea8c186/lightllm/models/deepseek2/triton_kernel/gqa_flash_decoding_stage2.py
+ 
+ import logging
++import torch
+ from typing import NamedTuple, Optional, Tuple
+ 
+ import triton
+@@ -28,9 +29,10 @@
+ 
+ from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+ from sglang.srt.environ import envs
+-from sglang.srt.utils import get_device_core_count, is_gfx95_supported, is_hip
++from sglang.srt.utils import get_device_core_count, is_cuda, is_gfx95_supported, is_hip
+ 
+ _is_hip = is_hip()
++_is_cuda_sm80 = is_cuda() and torch.cuda.get_device_capability()[0] == 8
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -808,6 +810,17 @@
+     elif Lk == 288:
+         BLOCK_DMODEL = 256
+         BLOCK_DPE = 32
++    elif Lk == 160:
++        # Kimi-K3-0.40B-MXFP4 smoke model: kv_lora_rank 128 + rope 32.
++        # Same nope/rope split as the 288/576 MLA geometries above.
++        BLOCK_DMODEL = 128
++        BLOCK_DPE = 32
++    elif Lk == 608:
++        # Kimi K3.1 Pro full model: kv_lora_rank 576 + rope 32.
++        # 608 is not decomposable into pow2 + pow2, so pin it explicitly
++        # instead of falling into the next_power_of_2 branch.
++        BLOCK_DMODEL = 1024
++        BLOCK_DPE = 0
+     else:
+         BLOCK_DMODEL = triton.next_power_of_2(Lk)
+         BLOCK_DPE = 0
+@@ -842,6 +855,11 @@
+             bucket.num_stages,
+         )
+ 
++    if Lk == 608 and _is_cuda_sm80:
++        # A800 (163KB smem) cannot fit the default BLOCK=32/stages=2
++        # geometry for the 608-dim MLA latent; clamp to keep smem ~96KB.
++        BLOCK = min(BLOCK, 16)
++
+     # Blocks at or above the split count return immediately, so the grid shrinks too.
+     grid = (batch, head_tiles, forced_kv_splits or MAX_KV_SPLITS)
+ 

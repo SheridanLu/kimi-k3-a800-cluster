@@ -1,0 +1,100 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/layers/attention/hybrid_linear_attn_backend.py.orig-dflash	2026-12-03 02:28:53.301668754 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/layers/attention/hybrid_linear_attn_backend.py	2026-12-04 00:07:09.001035392 +0800
+@@ -71,6 +71,11 @@
+         # unless --enable-linear-replayssm is set.
+         self.replayssm_write_pos_list = None
+         self.replayssm_force_flush_list = None
++        # Per-bs static request-scoped verify-snapshot row buffers (spec-pp
++        # KDA); captured by pointer at target_verify capture, refreshed
++        # in-place each replay by _replay_metadata. None unless the subclass
++        # sets spec_pp_request_scoped_intermediate.
++        self.pp_verify_intermediate_list = None
+         self.query_start_loc_list = []
+         self.retrieve_next_token_list = []
+         self.retrieve_next_sibling_list = []
+@@ -468,6 +473,20 @@
+             dtype=torch.int32,
+             device=self.device,
+         )
++        if getattr(self, "spec_pp_request_scoped_intermediate", False):
++            # spec-pp KDA: the captured verify kernels bake these per-bs
++            # buffers; _replay_metadata refreshes them in-place from the live
++            # req_pool_indices before every replay (discard row = pool size).
++            self.pp_verify_intermediate_list = []
++            for i in range(max_bs):
++                self.pp_verify_intermediate_list.append(
++                    torch.full(
++                        (i + 1,),
++                        self.req_to_token_pool.size,
++                        dtype=torch.int32,
++                        device=self.device,
++                    )
++                )
+ 
+     def init_cpu_graph_state(self, max_bs: int, max_num_tokens: int):
+         assert (
+@@ -586,6 +605,25 @@
+             mamba_indices = self._translate_mamba_indices(mamba_indices)
+             mamba_indices[bs - num_padding :] = -1
+             self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
++        if (
++            self.pp_verify_intermediate_list is not None
++            and forward_mode.is_target_verify()
++        ):
++            # spec-pp KDA: refresh the request-scoped verify-snapshot rows
++            # in-place from the LIVE req_pool_indices. The captured verify
++            # kernels bake this buffer's address; without this refresh every
++            # replay would snapshot into the capture-time rows and the deferred
++            # commit would read never-written (zero) scratch. Validity mirrors
++            # kda_backend._forward_target_verify (padded rows -> discard row).
++            _req_rows = req_pool_indices[:bs].to(torch.int32)
++            _valid = self.state_indices_list[bs - 1][:bs] >= 0
++            self.pp_verify_intermediate_list[bs - 1].copy_(
++                torch.where(
++                    _valid,
++                    _req_rows,
++                    torch.full_like(_req_rows, self.req_to_token_pool.size),
++                )
++            )
+         # Refresh the static track-dest buffer in-place (translated); the captured
+         # track-save reads it, leaving the handed-in InputBuffer slot read-only.
+         # Hand out only the refreshed [:bs] prefix — Mamba2's track-save slices
+@@ -1202,12 +1240,18 @@
+         mamba_steps_to_track: Optional[torch.Tensor],
+         model,
+         req_pool_indices: Optional[torch.Tensor] = None,
++        state_indices_tensor: Optional[torch.Tensor] = None,
+     ):
+         """Update mamba states after MTP verify via a fused gather-scatter kernel.
+ 
+         ``req_pool_indices`` serves implementations that must re-derive the state
+         slot ids instead of reusing this step's ``forward_metadata``; the scatter
+         below reads the metadata it just planned.
++
++        ``state_indices_tensor`` lets the caller pin the slot ids explicitly.
++        Pipeline parallelism needs that: only the last PP rank knows the accept
++        result, so every other rank commits a few microbatches later, when
++        ``forward_metadata`` already describes a different microbatch.
+         """
+         del req_pool_indices
+         request_number = last_correct_step_indices.shape[0]
+@@ -1218,11 +1262,14 @@
+                 mamba_track_indices
+             )
+ 
+-        state_indices_tensor = (
+-            self.linear_attn_backend.forward_metadata.mamba_cache_indices[
+-                :request_number
+-            ]
+-        )
++        if state_indices_tensor is None:
++            state_indices_tensor = (
++                self.linear_attn_backend.forward_metadata.mamba_cache_indices[
++                    :request_number
++                ]
++            )
++        else:
++            state_indices_tensor = state_indices_tensor[:request_number]
+ 
+         req_pool = self.linear_attn_backend.req_to_token_pool
+         mamba_caches = req_pool.get_speculative_mamba2_params_all_layers()

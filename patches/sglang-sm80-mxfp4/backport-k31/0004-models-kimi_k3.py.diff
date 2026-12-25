@@ -1,0 +1,323 @@
+--- /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/models/kimi_k3.py.orig-k31	2026-12-02 22:37:22.358149815 +0800
++++ /root/miniconda3/envs/sglang/lib/python3.11/site-packages/sglang/srt/models/kimi_k3.py	2026-12-04 02:40:29.217295267 +0800
+@@ -132,6 +132,115 @@
+ )
+ 
+ logger = logging.getLogger(__name__)
++import os
++
++# --- r50 stage-stash probe (diagnostic; env-gated, zero behavior change) ---
++# Locates the layer whose output starts collapsing verify hidden rows into
++# (near-)copies of the previous row under CUDA graph replay. Same discipline
++# as the r49 lmheadin probe: inside stream capture ONLY stash tensor
++# references (a D2H sync inside capture is illegal); the runner's
++# post-replay hook (_r50_model_replay_readout) reads row fingerprints from
++# the stashed buffers after the replay that consumed them. Eager forwards
++# print the "in"/"out" fingerprint at touch time. Gated by
++# SGLANG_DFLASH_PROBE. aux = attn_res.block_residual bank ([T, NB, H], the
++# K3 attention-residual stream) when active, else the layer residual.
++_R50_PROBE_ON = os.environ.get("SGLANG_DFLASH_PROBE", "0") == "1"
++_R50_STASH = {}  # rows -> {stage_name: (hidden, aux_or_None)}
++_R50_N = {"eager_fwd": 0, "replay": 0}
++
++
++def _r50_stage_order(name):
++    if name == "in":
++        return (-1, 0)
++    if name == "out":
++        return (1 << 30, 0)
++    return (int(name[1:]), 0)
++
++
++def _r50_rowstats(t):
++    sums = [float(v) for v in t.sum(dim=1).tolist()]
++    adj = (
++        [float(v) for v in (t[1:] - t[:-1]).abs().max(dim=1).values.tolist()]
++        if t.shape[0] > 1
++        else []
++    )
++    return sums, adj
++
++
++def _r50_fp(hidden, aux):
++    """Returns (text, collapsed). collapsed = any adjacent-row max-abs-diff
++    < 0.01 over the first 8 rows, hidden stream or aux stream."""
++    hs = hidden.detach().float()[:8]
++    lines = []
++    collapsed = False
++    sums, adj = _r50_rowstats(hs)
++    lines.append("hsum=%s" % [round(v, 2) for v in sums])
++    lines.append("hadj=%s" % [round(v, 4) for v in adj])
++    if any(v < 0.01 for v in adj):
++        collapsed = True
++    if aux is not None:
++        at = aux.detach()
++        if at.ndim == 3:  # snapshot bank: flatten blocks per row
++            at = at.reshape(at.shape[0], -1)
++        if at.ndim == 2 and at.shape[0] > 1:
++            bsum, badj = _r50_rowstats(at[:8].float())
++            lines.append("bsum=%s" % [round(v, 2) for v in bsum])
++            lines.append("badj=%s" % [round(v, 4) for v in badj])
++            if any(v < 0.01 for v in badj):
++                collapsed = True
++    return " ".join(lines), collapsed
++
++
++def _r50_stage_touch(stage, hidden, aux, capturing):
++    try:
++        rows = int(hidden.shape[0])
++        _R50_STASH.setdefault(rows, {})[stage] = (hidden, aux)
++        if (
++            not capturing
++            and stage in ("in", "out")
++            and _R50_N["eager_fwd"] < 2
++        ):
++            text, _col = _r50_fp(hidden, aux)
++            logger.info(
++                "[DFLASH_PROBE] r50 eager pid=%d stage=%s rows=%d ptr=%d %s",
++                os.getpid(), stage, rows, int(hidden.data_ptr()), text,
++            )
++            if stage == "in":
++                _R50_N["eager_fwd"] += 1
++    except Exception as exc:
++        logger.info("[DFLASH_PROBE] r50 fmt-error err=%r", exc)
++
++
++def _r50_model_replay_readout(rows):
++    if _R50_N["replay"] >= 3:
++        return
++    _R50_N["replay"] += 1
++    try:
++        entry = _R50_STASH.get(rows)
++        if not entry:
++            logger.info(
++                "[DFLASH_PROBE] r50 replay pid=%d rows=%d no-stash keys=%s",
++                os.getpid(), rows, sorted(_R50_STASH),
++            )
++            return
++        names = sorted(entry, key=_r50_stage_order)
++        logger.info(
++            "[DFLASH_PROBE] r50 replay pid=%d rows=%d nstages=%d",
++            os.getpid(), rows, len(names),
++        )
++        prev_col = None
++        for name in names:
++            hidden, aux = entry[name]
++            text, col = _r50_fp(hidden, aux)
++            if name in ("in", "out") or col != prev_col:
++                logger.info(
++                    "[DFLASH_PROBE] r50 replay pid=%d stage=%s collapsed=%s %s",
++                    os.getpid(), name, col, text,
++                )
++            prev_col = col
++    except Exception as exc:
++        logger.info("[DFLASH_PROBE] r50 replay-err err=%r", exc)
++# --- end r50 stage-stash probe ---
+ _is_hip = is_hip()
+ _is_npu = is_npu()
+ _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
+@@ -2336,6 +2445,8 @@
+             forward_batch=forward_batch,
+             zero_allocator=zero_allocator,
+         )
++        if isinstance(result, tuple):
++            result = result[0]
+ 
+         if qkv_latent_func is not None:
+             get_attn_tp_context().clear_attn_inputs()
+@@ -2524,6 +2635,9 @@
+         return out, None, False
+ 
+ 
++from sglang.srt.models.kimi_k3_dflash import _DFLASH_AUX_PREFIX
++
++
+ class KimiK3LinearModel(nn.Module):
+     """K3 language-model backbone."""
+ 
+@@ -2613,6 +2727,13 @@
+             if TYPE_CHECKING:
+                 assert isinstance(hidden_states, torch.Tensor)
+                 assert isinstance(residual, torch.Tensor | None)
++            if residual is not None and residual.shape[0] != hidden_states.shape[0]:
++                # Capture dummy proxy buffers are sized by max_num_token
++                # (max_bs * captured_req_width, e.g. 4*5=20 rows) while this
++                # rank's forward runs at bs rows. Real PP transfers always
++                # send a bank matching the local token count, so the extra
++                # rows are unread padding: align the inherited bank here.
++                residual = residual[: hidden_states.shape[0]]
+ 
+         # mlp-sync (DP attention OR MoE a2a/EP) pads extend batches to a
+         # multiple of attn_tp_size; attention layers run on the real rows
+@@ -2659,6 +2780,13 @@
+         )
+         sp_sharded = False
+         aux_hidden_states = []
++        if _R50_PROBE_ON:
++            _r50_stage_touch(
++                "in",
++                hidden_states,
++                attn_res.block_residual if attn_res is not None else residual,
++                torch.cuda.is_current_stream_capturing(),
++            )
+         for i in range(self.start_layer, self.end_layer):
+             if sp_sharded and not self.layers[i]._sp_moe:
+                 hidden_states = _sp_all_gather_rows(hidden_states)
+@@ -2674,9 +2802,17 @@
+                     input_sharded=sp_sharded,
+                     keep_sharded=sp_attn_res,
+                 )
++            if _R50_PROBE_ON:
++                _r50_stage_touch(
++                    "L%04d" % i,
++                    hidden_states,
++                    attn_res.block_residual if attn_res is not None else residual,
++                    torch.cuda.is_current_stream_capturing(),
++                )
+             if (
+                 self.dspark_layers_to_capture is not None
+                 and i in self.dspark_layers_to_capture
++                and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
+             ):
+                 aux_hidden_states.append(
+                     self._dspark_capture_stream(i, hidden_states, residual, attn_res)
+@@ -2690,9 +2826,33 @@
+                     # full stream head (bit-identical to the fused fold).
+                     hidden_states = residual + hidden_states
+                 residual = attn_res.block_residual  # raw bank across ranks
+-            return PPProxyTensors(
+-                {"hidden_states": hidden_states, "residual": residual}
+-            )
++            proxy = {"hidden_states": hidden_states, "residual": residual}
++            if self.dspark_layers_to_capture is not None:
++                # DFLASH aux capture under PP: ride along keyed by global
++                # layer id so the last rank reassembles them in
++                # layers_to_capture order regardless of rank appends.
++                for layer_id, aux in zip(
++                    self._local_dflash_capture_ids, aux_hidden_states
++                ):
++                    proxy[f"{_DFLASH_AUX_PREFIX}{layer_id}"] = aux
++                if (
++                    not self.pp_group.is_first_rank
++                    and (self.start_layer - 1) in self.dspark_layers_to_capture
++                    and (self.start_layer - 1)
++                    not in self._local_dflash_capture_ids
++                ):
++                    # The previous stage's boundary layer: recompute its
++                    # stream from the incoming wire pair.
++                    proxy[f"{_DFLASH_AUX_PREFIX}{self.start_layer - 1}"] = (
++                        self._dspark_capture_stream(
++                            self.start_layer - 1, hidden_states, residual, None
++                        )
++                    )
++                if pp_proxy_tensors is not None:
++                    for key, value in pp_proxy_tensors.tensors.items():
++                        if key.startswith(_DFLASH_AUX_PREFIX):
++                            proxy.setdefault(key, value)
++            return PPProxyTensors(proxy)
+ 
+         if hidden_states.shape[0] != 0:
+             if attn_res is not None:
+@@ -2727,13 +2887,26 @@
+                         self.output_attn_res_norm,
+                         self.norm,
+                     )
+-            else:
+-                if residual is None:
+-                    hidden_states = self.norm(hidden_states)
+-                else:
+-                    hidden_states, _ = self.norm(hidden_states, residual)
+-
++        if _R50_PROBE_ON:
++            _r50_stage_touch(
++                "out", hidden_states, None,
++                torch.cuda.is_current_stream_capturing(),
++            )
+         if self.dspark_layers_to_capture is not None:
++            upstream = []
++            if pp_proxy_tensors is not None:
++                upstream = [
++                    pp_proxy_tensors[f"{_DFLASH_AUX_PREFIX}{layer_id}"]
++                    for layer_id in self.dspark_layers_to_capture
++                    if layer_id < self.start_layer
++                ]
++            aux_hidden_states = upstream + aux_hidden_states
++            assert len(aux_hidden_states) == len(self.dspark_layers_to_capture), (
++                "incomplete DFLASH aux hidden capture under PP: got "
++                f"{len(aux_hidden_states)}, want "
++                f"{len(self.dspark_layers_to_capture)} "
++                f"(layers_to_capture={self.dspark_layers_to_capture})"
++            )
+             return hidden_states, aux_hidden_states
+         return hidden_states
+ 
+@@ -2800,6 +2973,28 @@
+     def get_input_embeddings(self):
+         return self.model.embed_tokens
+ 
++    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
++        # DFLASH aux capture works under PP: every rank flags the captured
++        # layers it owns and forwards the results down the chain; only the
++        # last rank surfaces them through the logits processor.
++        self.capture_aux_hidden_states = self.pp_group.is_last_rank
++        self.model.dspark_layers_to_capture = list(layer_ids)
++        self.model._local_dflash_capture_ids = sorted(
++            i
++            for i in layer_ids
++            if self.model.start_layer <= i < self.model.end_layer
++        )
++
++    def get_pp_proxy_dflash_aux_keys(self) -> list[str]:
++        # DFlash aux captures living on upstream PP stages: capture/replay
++        # banks must pre-allocate their dflash_aux_{id} slots so the last
++        # rank's forward finds them in pp_proxy_tensors (KeyError dflash_aux_7).
++        return [
++            f"{_DFLASH_AUX_PREFIX}{layer_id}"
++            for layer_id in (self.model.dspark_layers_to_capture or [])
++            if layer_id < self.model.start_layer
++        ]
++
+     def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
+         if self.pp_group.world_size > 1:
+             # Capture layers living on non-last PP ranks would be silently
+@@ -3533,4 +3728,39 @@
+                 pass
+ 
+ 
+-EntryClass = [KimiK3ForConditionalGeneration]
++class KimiK31ForConditionalGeneration(KimiK3ForConditionalGeneration):
++    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
++        if self.language_model is None:
++            raise AttributeError(
++                "DFLASH layer capture is not available in encoder-only mode"
++            )
++        self.language_model.set_dflash_layers_to_capture(layer_ids)
++
++    def get_pp_proxy_dflash_aux_keys(self) -> list[str]:
++        # Top-level delegation: the runner holds this class, the bank-key
++        # list lives on the language model.
++        if self.language_model is None:
++            return []
++        return self.language_model.get_pp_proxy_dflash_aux_keys()
++
++    def post_load_weights(self):
++        self._check_dsa_indexer_loaded()
++        super().post_load_weights()
++
++    def _check_dsa_indexer_loaded(self) -> None:
++        if getattr(self.config, "dsa_config", None) is None:
++            return
++        indexer_params = [
++            name for name, _ in self.named_parameters()
++            if ".self_attn.indexer." in name
++        ]
++        assert indexer_params, (
++            "Kimi-K3.1: DSA indexer modules were not instantiated; "
++            "the running sglang model code does not match this checkpoint."
++        )
++
++
++EntryClass = [
++    KimiK3ForConditionalGeneration,
++    KimiK31ForConditionalGeneration,
++]
